@@ -110,7 +110,15 @@ describe("derivePendingBackgroundWork", () => {
         },
       ],
     });
-    expect(tasks).toEqual([{ taskId: "cmd-1", description: "npm test", kind: "command" }]);
+    expect(tasks).toEqual([
+      {
+        taskId: "cmd-1",
+        description: "npm test",
+        kind: "command",
+        command: "npm test",
+        itemId: "item-1",
+      },
+    ]);
   });
 
   it("excludes rolled_back items when the latest run is waiting", () => {
@@ -147,8 +155,57 @@ describe("derivePendingBackgroundWork", () => {
         taskId: "cmd-new",
         description: "still pending",
         kind: "command",
+        command: "npm test",
+        itemId: "item-new",
       },
     ]);
+  });
+
+  it("propagates awaited, command, and itemId from server-owned monitor command turn items", () => {
+    const tasks = derivePendingBackgroundWork({
+      latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+      providerThreads: [{ id: "pt-1" as never }],
+      turnItems: [
+        {
+          id: "turn-item:monitor:mon_1" as never,
+          type: "command_execution",
+          status: "running",
+          title: "Watch build",
+          nativeItemRef: null,
+          input: "tail -f build.log",
+          monitor: true,
+          awaited: true,
+        },
+        {
+          id: "turn-item:monitor:mon_2" as never,
+          type: "command_execution",
+          status: "running",
+          title: "Dev server",
+          nativeItemRef: null,
+          input: "npm run dev",
+          monitor: true,
+        },
+      ],
+    });
+    expect(tasks).toEqual([
+      {
+        taskId: "turn-item:monitor:mon_1",
+        description: "Watch build",
+        kind: "monitor",
+        command: "tail -f build.log",
+        itemId: "turn-item:monitor:mon_1",
+        awaited: true,
+      },
+      {
+        taskId: "turn-item:monitor:mon_2",
+        description: "Dev server",
+        kind: "monitor",
+        command: "npm run dev",
+        itemId: "turn-item:monitor:mon_2",
+      },
+    ]);
+    expect(backgroundWorkHoldsCompletion([tasks[0]!])).toBe(true);
+    expect(backgroundWorkHoldsCompletion([tasks[1]!])).toBe(false);
   });
 
   it("includes nonterminal turn items and excludes completed ones", () => {
@@ -174,7 +231,15 @@ describe("derivePendingBackgroundWork", () => {
         },
       ],
     });
-    expect(tasks).toEqual([{ taskId: "cmd-1", description: "npm test", kind: "command" }]);
+    expect(tasks).toEqual([
+      {
+        taskId: "cmd-1",
+        description: "npm test",
+        kind: "command",
+        command: "npm test",
+        itemId: "item-1",
+      },
+    ]);
   });
 
   it("excludes Grok persistent monitors", () => {
@@ -232,6 +297,33 @@ describe("derivePendingBackgroundWork", () => {
     });
 
     expect(tasks).toEqual([]);
+  });
+  it("includes items with a null run id even when runs list has rolled_back rows", () => {
+    const tasks = derivePendingBackgroundWork({
+      latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+      providerThreads: [{ id: "pt-1" as never }],
+      runs: [{ id: "run-1" as never, ordinal: 1, status: "rolled_back" }],
+      turnItems: [
+        {
+          id: "item-null-run" as never,
+          type: "command_execution",
+          status: "running",
+          title: "orphan item",
+          runId: null,
+          nativeItemRef: { nativeId: "cmd-null" },
+          input: "echo orphan",
+        },
+      ],
+    });
+    expect(tasks).toEqual([
+      {
+        taskId: "cmd-null",
+        description: "orphan item",
+        kind: "command",
+        command: "echo orphan",
+        itemId: "item-null-run",
+      },
+    ]);
   });
 });
 
@@ -306,7 +398,13 @@ describe("derivePendingBackgroundWork kinds", () => {
         kind: "subagent",
         childThreadId: "thread:other",
       },
-      { taskId: "cmd", description: "npm test", kind: "command" },
+      {
+        taskId: "cmd",
+        description: "npm test",
+        kind: "command",
+        command: "npm test",
+        itemId: "item-cmd",
+      },
     ]);
   });
 
