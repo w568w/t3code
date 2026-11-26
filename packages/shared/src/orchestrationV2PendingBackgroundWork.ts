@@ -6,6 +6,7 @@ import type {
   OrchestrationV2TurnItem,
   ThreadId,
   ThreadPullRequestLink,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { isOrchestrationV2WorkActive, RunId } from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
@@ -42,6 +43,16 @@ export function turnItemUpdateCanEndBackgroundWork(
   item: Pick<OrchestrationV2TurnItem, "type" | "status">,
 ): boolean {
   return BACKGROUND_TURN_ITEM_TYPES.has(item.type) && !isOrchestrationV2WorkActive(item.status);
+}
+
+export function isServerProcessMonitorItem(
+  item: Pick<OrchestrationV2TurnItem, "type" | "providerThreadId"> & {
+    readonly monitor?: boolean | undefined;
+  },
+): boolean {
+  return (
+    item.type === "command_execution" && item.monitor === true && item.providerThreadId === null
+  );
 }
 
 export function deriveBlockedOnThreadWait(input: {
@@ -164,6 +175,7 @@ type PendingBackgroundWorkTurnItem = {
   } | null;
   readonly input?: unknown;
   readonly monitor?: boolean | undefined;
+  readonly awaited?: true | undefined;
   readonly prompt?: string | undefined;
   readonly childThreadId?: ThreadId | null;
   readonly remoteChild?: { readonly environmentId: string; readonly threadId: string } | undefined;
@@ -231,7 +243,17 @@ function pendingTaskFromTurnItem(
         ...(item.childThreadId == null ? {} : { childThreadId: item.childThreadId }),
       };
     case "command_execution":
-      return { ...named, kind: item.monitor === true ? "monitor" : "command" };
+      return {
+        ...named,
+        kind: item.monitor === true ? "monitor" : "command",
+        ...(typeof item.input === "string" && item.input.trim().length > 0
+          ? { command: item.input }
+          : {}),
+        ...(typeof item.id === "string" && item.id.length > 0
+          ? { itemId: item.id as TurnItemId }
+          : {}),
+        ...(item.awaited === true ? { awaited: true as const } : {}),
+      };
     default:
       return { ...named, kind: "background_task" };
   }
