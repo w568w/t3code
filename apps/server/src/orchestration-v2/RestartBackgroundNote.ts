@@ -75,7 +75,9 @@ export function cancelledTurnItemWork(
         kind: item.monitor === true ? "monitor" : "shell",
         label: compactLabel(item.input) ?? compactLabel(item.title) ?? "background command",
         id: item.id,
-        ...(item.completionWake === "always" ? { awaited: true as const } : {}),
+        ...(item.completionWake === "always" || item.awaited === true
+          ? { awaited: true as const }
+          : {}),
         ...owner,
       };
     case "dynamic_tool": {

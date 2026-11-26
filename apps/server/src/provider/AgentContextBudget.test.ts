@@ -43,6 +43,7 @@ import {
   makeClaudeQueryOptions,
 } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as PendingSettleScripts from "../orchestration-v2/PendingSettleScripts.ts";
+import * as ProcessMonitorService from "../orchestration-v2/ProcessMonitorService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestSyncReactor from "../orchestration-v2/PullRequestSyncReactor.ts";
@@ -301,6 +302,7 @@ const layerPeerForwarding = PeerForwarding.layer.pipe(Layer.provideMerge(layerPe
 
 const layerPeersAndHandoff = Layer.mergeAll(
   PeerLinkRequests.layer,
+  ProcessMonitorService.layer,
   RemoteDelegation.layer,
   ThreadHandoff.layer,
   HandoffImport.layer,
