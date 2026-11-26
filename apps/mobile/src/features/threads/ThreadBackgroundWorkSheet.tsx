@@ -208,6 +208,11 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
               {work.map(({ item, pending, turnItem }) => {
                 const execution = turnItem?.type === "command_execution" ? turnItem : null;
                 const command = commandDisplayText(pending?.command ?? execution?.input ?? "");
+                const streamItemId = pending?.itemId ?? execution?.id;
+                const canStream =
+                  streams &&
+                  streamItemId !== undefined &&
+                  (execution === null || execution.status === "running");
                 const title =
                   command && (!pending?.description || command === item.label) ? null : item.label;
                 const showHeader = !!title || item.needsUserAction;
@@ -237,7 +242,7 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
                         {elapsed}
                       </View>
                     ) : null}
-                    {command || execution ? (
+                    {command || canStream ? (
                       <View className="overflow-hidden rounded-xl border border-border">
                         {command ? (
                           <BackgroundCommand
@@ -246,11 +251,13 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
                             elapsed={showHeader ? null : elapsed}
                           />
                         ) : null}
-                        {streams && execution?.status === "running" ? (
+                        {canStream ? (
                           <ThreadCommandOutput
                             environmentId={target.environmentId}
-                            threadId={pending?.sourceThreadId ?? execution.threadId}
-                            itemId={execution.id}
+                            threadId={
+                              pending?.sourceThreadId ?? execution?.threadId ?? target.threadId
+                            }
+                            itemId={streamItemId}
                             themeAppearance={themeAppearance}
                             resizeLabel={title ?? command.slice(0, 100)}
                           />
