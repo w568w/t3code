@@ -308,6 +308,24 @@ describe("resolveThreadListStatus", () => {
   };
   const idle = { hasPendingApprovals: false, hasPendingUserInput: false, runtime: null };
 
+  it("treats a running thread blocked on a timer wait as waiting", () => {
+    expect(
+      resolveThreadListStatus({
+        ...idle,
+        runtime,
+        blockedOnTimerWait: true,
+      }),
+    ).toBe("waiting");
+    expect(
+      resolveThreadListStatus({
+        ...idle,
+        hasPendingApprovals: true,
+        runtime,
+        blockedOnTimerWait: true,
+      }),
+    ).toBe("approval");
+  });
+
   it("prioritizes awaiting input over a running runtime, below approval", () => {
     expect(
       resolveThreadListStatus({

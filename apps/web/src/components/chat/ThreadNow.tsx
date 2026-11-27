@@ -80,17 +80,20 @@ export function ThreadNow({
   attention,
   work,
   goal,
+  scheduled = null,
 }: {
   /** Something that needs you elsewhere, such as a subagent's question. */
   readonly attention: ThreadNowItem | null;
   readonly work: ThreadNowItem | null;
   readonly goal: ThreadNowItem | null;
+  readonly scheduled?: ThreadNowItem | null;
 }): ReactNode {
   return (
     <>
       {attention ? <ThreadNowLine item={attention} announce /> : null}
       {work ? <ThreadNowLine item={work} /> : null}
       {goal ? <ThreadNowLine item={goal} /> : null}
+      {scheduled ? <ThreadNowLine item={scheduled} /> : null}
     </>
   );
 }
