@@ -1,5 +1,8 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ScheduledTask } from "@t3tools/contracts";
+import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
+import * as Predicate from "effect/Predicate";
 import { msg } from "gt-react";
 import { m, type MessageResolver } from "~/i18n/messages";
 
@@ -7,6 +10,82 @@ export type ActiveScheduledTask = ScheduledTask & {
   readonly nextRunAt: string;
   readonly blockedByPolicy: undefined;
 };
+
+export interface ActiveThreadTimerWait {
+  readonly id: string;
+  readonly title: string;
+  readonly isCron: boolean;
+  readonly wakeAt?: string | undefined;
+  readonly meta?: string | undefined;
+  readonly prompt?: string | undefined;
+}
+
+const trimNonEmpty = (value: unknown): string | undefined =>
+  typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+
+const positiveNumber = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+
+/**
+ * Extracts active timer/schedule waits for the running run (`activeRunId`).
+ * Reads Antigravity `schedule` parameters from `item.input` when present.
+ */
+export function extractActiveTimerWaits(
+  turnItems: ThreadStructure["turnItems"] | undefined,
+  activeRunId: string | null | undefined,
+  resolve: MessageResolver = m,
+): ReadonlyArray<ActiveThreadTimerWait> {
+  if (!activeRunId || !Array.isArray(turnItems) || turnItems.length === 0) return [];
+  const waits: Array<ActiveThreadTimerWait> = [];
+  for (const item of turnItems) {
+    if (
+      item.type !== "dynamic_tool" ||
+      item.wait?.kind !== "timer" ||
+      (item.status !== "running" && item.status !== "waiting") ||
+      item.runId !== activeRunId
+    ) {
+      continue;
+    }
+    const raw = Predicate.isObject(item.input) ? item.input : undefined;
+    const { cron, wakeAt } = item.wait;
+    const duration = positiveNumber(raw?.DurationSeconds);
+    const maxRuns = positiveNumber(raw?.MaxIterations);
+    const condition = trimNonEmpty(raw?.TimerCondition);
+    const meta = [
+      duration !== undefined ? formatDuration(duration * 1_000, resolve) : undefined,
+      maxRuns !== undefined
+        ? resolve(
+            msg({ context: "scheduled timer max iterations" })`max ${{ count: maxRuns }} runs`,
+          )
+        : undefined,
+      raw?.IsDaemon === true
+        ? resolve(msg({ context: "scheduled timer flag" })`daemon`)
+        : undefined,
+      raw?.ExactTiming === true
+        ? resolve(msg({ context: "scheduled timer flag" })`exact timing`)
+        : undefined,
+      condition && condition !== "never"
+        ? resolve(msg({ context: "scheduled timer cancel condition" })`cancel on ${{ condition }}`)
+        : undefined,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const prompt = trimNonEmpty(raw?.Prompt) ?? item.wait.prompt;
+    waits.push({
+      id: String(item.id),
+      title:
+        cron ??
+        (wakeAt
+          ? resolve(msg({ context: "scheduled wait label" })`Timer`)
+          : resolve(msg({ context: "scheduled wait label" })`Schedule`)),
+      isCron: cron !== undefined,
+      ...(wakeAt ? { wakeAt } : {}),
+      ...(meta ? { meta } : {}),
+      ...(prompt ? { prompt } : {}),
+    });
+  }
+  return waits;
+}
 
 /**
  * A task is actively scheduled iff it has a concrete upcoming trigger and is not policy-blocked.
@@ -42,14 +121,14 @@ export function formatNextScheduledRunLabel(
 ): string {
   const diffMs = Date.parse(nextRunAt) - nowMs;
   if (!Number.isFinite(diffMs) || diffMs <= 0) {
-    return resolve(msg("due now", { $context: "scheduled task next run" }));
+    return resolve(msg({ context: "scheduled task next run" })`due now`);
   }
   const minutes = Math.ceil(diffMs / 60_000);
   if (minutes < 2) return resolve(msg("in under a minute"));
-  if (minutes < 60) return resolve(msg("in {minutes}m", { minutes }));
+  if (minutes < 60) return resolve(msg`in ${{ minutes }}m`);
   const hours = Math.round(minutes / 60);
-  if (hours < 24) return resolve(msg("in {hours}h", { hours }));
-  return resolve(msg("in {days}d", { days: Math.round(hours / 24) }));
+  if (hours < 24) return resolve(msg`in ${{ hours }}h`);
+  return resolve(msg`in ${{ days: Math.round(hours / 24) }}d`);
 }
 
 export interface SidebarThreadScheduledSummary {
