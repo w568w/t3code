@@ -226,6 +226,11 @@ describe("resolveThreadListStatus", () => {
     expect(resolveThreadListStatus(present({ ...raw, blockedOnThreadWait: false }))).toBe(
       "working",
     );
+    const timerBlocked = present({ ...raw, blockedOnTimerWait: true });
+    expect(resolveThreadListStatus(timerBlocked)).toBe("waiting");
+    expect(resolveThreadListStatus({ ...timerBlocked, hasPendingApprovals: true })).toBe(
+      "approval",
+    );
   });
 
   it("settles a failure the user opened to ready in the row, keeping the raw status", () => {

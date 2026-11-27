@@ -1934,6 +1934,54 @@ describe("AntigravityAdapter work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("keeps a silent scheduled wake in its run past the command hold bound", () =>
+    Effect.gen(function* () {
+      const agy = yield* openRunningCommand(
+        {},
+        {
+          initialToolCalls: [
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_schedule",
+              kind: "other",
+              title: "Run schedule",
+              status: "in_progress",
+              rawInput: { DurationSeconds: 3600, Prompt: "Continue the task" },
+            },
+          ],
+        },
+      );
+      const turn = yield* agy.thread.startTurn("chart");
+      yield* agy.awaitPromptSettled();
+      const scheduleItem = agy.harness
+        .turnItems(turn)
+        .find((item) => item.nativeItemRef?.nativeId === "call_schedule");
+      assert.isTrue(
+        scheduleItem?.type === "dynamic_tool" &&
+          scheduleItem.wait?.kind === "timer" &&
+          scheduleItem.wait.prompt === "Continue the task" &&
+          scheduleItem.wait.wakeAt !== undefined,
+        "scheduled wake turn item carries normalized timer wait metadata",
+      );
+      yield* TestClock.adjust("61 minutes");
+      yield* agy.send({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call_schedule",
+        status: "completed",
+      });
+      yield* agy.send(u.msg("Picked the task back up."));
+      yield* agy.send(AGY_USAGE);
+      yield* TestClock.adjust("3 seconds");
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      assert.include(
+        agy.harness.assistantText(turn),
+        "Picked the task back up.",
+        "the wake reply stays in the run",
+      );
+      assert.lengthOf(agy.offers, 0);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("handles two parallel background commands finishing 500 ms apart", () =>
     Effect.gen(function* () {
       const profile = yield* makeAgyProfile("t3-agy-race-");
