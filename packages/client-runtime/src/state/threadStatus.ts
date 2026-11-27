@@ -24,6 +24,7 @@ export type ThreadListStatusInput = Pick<
   | "pendingGuestMessageCount"
   | "runtime"
   | "blockedOnThreadWait"
+  | "blockedOnTimerWait"
   | "connectionPhase"
   | "remoteWorking"
 > & {
@@ -87,7 +88,10 @@ export function resolveThreadListStatus(thread: ThreadListStatusInput): ThreadLi
   if (request) return request;
   const connectionStatus = resolveThreadConnectionStatus(thread);
   if (connectionStatus !== null) return connectionStatus;
-  if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
+  if (
+    thread.runtime?.status === "running" &&
+    (thread.blockedOnThreadWait === true || thread.blockedOnTimerWait === true)
+  ) {
     return "waiting";
   }
   if (thread.runtime?.status === "preparing") {

@@ -2227,6 +2227,14 @@ const OrchestrationV2FeedbackRequestFields = {
   feedbackStatus: AgentFeedbackRequestStatus,
 } as const;
 
+export const OrchestrationV2DynamicToolWait = Schema.Struct({
+  kind: Schema.Literal("timer"),
+  wakeAt: Schema.optional(IsoDateTime),
+  cron: Schema.optional(TrimmedNonEmptyString),
+  prompt: Schema.optional(TrimmedNonEmptyString),
+});
+export type OrchestrationV2DynamicToolWait = typeof OrchestrationV2DynamicToolWait.Type;
+
 // Cached previews need the same omission markers as live items to fetch the full body.
 function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromString>(timestamp: T) {
   const base = {
@@ -2486,6 +2494,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       viewedImagePath: Schema.optional(TrimmedNonEmptyString),
       /** Read when the tool finished, so clients reserve the image's space before it loads. */
       viewedImageDimensions: Schema.optional(AssetImageDimensions),
+      wait: Schema.optional(OrchestrationV2DynamicToolWait),
       input: Schema.Unknown,
       output: Schema.optional(Schema.Unknown),
       /** Set on the wire when output was withheld; fetch it with getTurnItem. */
@@ -2816,6 +2825,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
     Schema.NullOr(Schema.Literals(["preparing", "starting", "running", "waiting"])),
   ),
   blockedOnThreadWait: Schema.optional(Schema.Boolean),
+  blockedOnTimerWait: Schema.optional(Schema.Boolean),
   /** Set only while some run blocks a user-started move, a queued one held after Stop included. */
   handoffBlocked: Schema.optional(Schema.Literal(true)),
   status: OrchestrationV2ShellThreadStatus,
@@ -2912,6 +2922,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   activityRunStartedAt: OrchestrationV2ThreadShell.fields.activityRunStartedAt,
   activityRunStatus: OrchestrationV2ThreadShell.fields.activityRunStatus,
   blockedOnThreadWait: OrchestrationV2ThreadShell.fields.blockedOnThreadWait,
+  blockedOnTimerWait: OrchestrationV2ThreadShell.fields.blockedOnTimerWait,
   handoffBlocked: OrchestrationV2ThreadShell.fields.handoffBlocked,
   status: Schema.optionalKey(OrchestrationV2ThreadShell.fields.status),
   lastError: OrchestrationV2ThreadShell.fields.lastError,

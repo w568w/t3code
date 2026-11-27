@@ -25,7 +25,7 @@ import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
 import { escapeAsterisksOutsideMath } from "~/markdown/wordsHast";
 import { assetMediaActionsSource } from "./ChatMarkdownMedia";
-import { ChevronDownIcon, ChevronRightIcon, Minimize2Icon, XIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, ClockIcon, Minimize2Icon, XIcon } from "lucide-react";
 import { Button } from "../ui/button";
 import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
 import {
@@ -68,7 +68,7 @@ import {
   thoughtPreviewDirection,
   thoughtPreviewMarkdown,
 } from "./TimelineWorkEntryRow.logic";
-import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
+import { formatWaitCountdownNow, formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
 import { useMcpServerIcon } from "./McpServerIconsContext";
 
 export const WorkGroupSection = memo(function WorkGroupSection({
@@ -128,6 +128,16 @@ function WorkingTimer({ createdAt }: { createdAt: string }) {
         () => formatWorkingTimerNow(createdAt, activeThreadEnvironmentId, m),
         true,
       )}
+      className="tabular-nums"
+    />
+  );
+}
+
+function WaitCountdown({ wakeAt }: { wakeAt: string }) {
+  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+  return (
+    <span
+      ref={tickTextContent(() => formatWaitCountdownNow(wakeAt, activeThreadEnvironmentId), true)}
       className="tabular-nums"
     />
   );
@@ -706,6 +716,16 @@ export function LiveWorkEntryTimelineRow({
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
 
   const failed = workEntryDisplayIndicatesToolFailure(row.entry);
+  const timerWait =
+    row.active && item?.type === "dynamic_tool" && item.wait?.kind === "timer"
+      ? item.wait
+      : undefined;
+  const timerWaitSubject = timerWait
+    ? [timerWait.cron, timerWait.prompt].filter(Boolean).join(" · ") ||
+      (timerWait.wakeAt
+        ? gt({ context: "scheduled wait label" })`Timer`
+        : gt({ context: "scheduled wait label" })`Schedule`)
+    : null;
   const thoughtLine =
     row.thought && !row.expanded
       ? liveThoughtLine(row.thought.detail ?? "", sliceThoughtPreviewSource)
@@ -759,7 +779,17 @@ export function LiveWorkEntryTimelineRow({
       ) : null}
       <LiveActivityRow
         label={
-          thoughtIsStatus ? (
+          timerWait ? (
+            <>
+              {gt`Waiting · ${{ subject: timerWaitSubject }}`}
+              {timerWait.wakeAt ? (
+                <>
+                  {" · "}
+                  <WaitCountdown wakeAt={timerWait.wakeAt} />
+                </>
+              ) : null}
+            </>
+          ) : thoughtIsStatus ? (
             row.active ? (
               gt`Thinking`
             ) : (
@@ -785,7 +815,12 @@ export function LiveWorkEntryTimelineRow({
         }
         dir={thoughtPreview === null ? undefined : thoughtPreviewDirection(thoughtPreview)}
         iconName={workEntryIconName(row.entry)}
-        toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}
+        iconNode={
+          timerWait ? <ClockIcon aria-hidden className="size-4 shrink-0 stroke-2" /> : undefined
+        }
+        toolIcon={
+          timerWait ? undefined : (row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon)
+        }
         failed={failed}
         active={row.active}
       />

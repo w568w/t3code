@@ -1,7 +1,7 @@
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
-import { type M, msg } from "gt-react";
+import { type M, mSource, msg } from "gt-react";
 
 export function formatWorkingTimerNow(
   startIso: string,
@@ -22,4 +22,19 @@ export function formatWorkingTimerNow(
   }
 
   return formatDuration(elapsedSeconds * 1_000, m);
+}
+
+export function formatWaitCountdownNow(
+  wakeAtIso: string,
+  environmentId: EnvironmentId,
+  nowMs = Date.now(),
+  m: M = mSource,
+): string {
+  const remainingSeconds = Math.ceil(
+    (Date.parse(wakeAtIso) - toServerClock(environmentId, nowMs)) / 1000,
+  );
+  if (!Number.isFinite(remainingSeconds) || remainingSeconds <= 0) {
+    return m(msg({ context: "scheduled timer countdown" })`due now`);
+  }
+  return m(msg`in ${{ duration: formatDuration(remainingSeconds * 1_000, m) }}`);
 }
