@@ -101,9 +101,9 @@ import {
   withPreviousProviderTurnUsage,
 } from "@t3tools/shared/orchestrationV2Timeline";
 import {
-  deriveBlockedOnThreadWait,
   derivePendingBackgroundWork,
   deriveRunningSubagentCount,
+  deriveRunWaitKind,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -2200,6 +2200,7 @@ export function threadShellFromProjection(
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     runs,
   });
+  const runWaitKind = deriveRunWaitKind({ activeRun, turnItems: projection.turnItems });
   return {
     createdBy: projection.thread.createdBy,
     creationSource: projection.thread.creationSource,
@@ -2257,7 +2258,8 @@ export function threadShellFromProjection(
     latestRunBackgroundWake:
       latestRun != null && isBackgroundWakeRunForShell(latestRun, projection),
     activeRunId: activeRun?.id ?? null,
-    blockedOnThreadWait: deriveBlockedOnThreadWait({ activeRun, turnItems: projection.turnItems }),
+    blockedOnThreadWait: runWaitKind === "thread",
+    blockedOnTimerWait: runWaitKind === "timer",
     activityRunStatus: activityRun?.status ?? runlessWorkStatus,
     activityRunStartedAt:
       activityRun !== null
@@ -2407,6 +2409,7 @@ type ShellThreadState = {
   readonly latestRunBackgroundWake: boolean;
   readonly activeRunId: RunId | null;
   readonly blockedOnThreadWait: boolean;
+  readonly blockedOnTimerWait: boolean;
   readonly activityRunStatus: ShellActivityRunStatus | null;
   readonly activityRunStartedAt: DateTime.Utc | null;
   readonly lastError: string | null;
@@ -2590,6 +2593,7 @@ function shellFromState(input: {
     latestRunBackgroundWake: input.state.latestRunBackgroundWake,
     activeRunId: input.state.activeRunId,
     blockedOnThreadWait: input.state.blockedOnThreadWait,
+    blockedOnTimerWait: input.state.blockedOnTimerWait,
     activityRunStatus: input.state.activityRunStatus,
     activityRunStartedAt: input.state.activityRunStartedAt,
     status: input.state.latestRunStatus,
@@ -11512,6 +11516,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           turnItems: pendingTurnItems.filter((item) => item.owedDelivery !== true),
           activeProviderThreadId: thread.activeProviderThreadId,
         });
+        const runWaitKind = deriveRunWaitKind({
+          activeRun:
+            row.active_run_id === null || row.active_run_status !== "running"
+              ? null
+              : { id: RunId.make(row.active_run_id), status: "running" },
+          turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
+        });
         return {
           thread,
           latestRunId,
@@ -11522,13 +11533,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           latestRunStopRequested,
           latestRunBackgroundWake,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
-          blockedOnThreadWait: deriveBlockedOnThreadWait({
-            activeRun:
-              row.active_run_id === null || row.active_run_status !== "running"
-                ? null
-                : { id: RunId.make(row.active_run_id), status: "running" },
-            turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
-          }),
+          blockedOnThreadWait: runWaitKind === "thread",
+          blockedOnTimerWait: runWaitKind === "timer",
           ...shellActivity(row),
           ...threadErrorSummary(
             terminalFailureItem?.type === "error" ? terminalFailureItem.failure : null,

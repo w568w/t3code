@@ -9,6 +9,7 @@ import {
   extractAntigravityUserInputQuestion,
   antigravityApprovalOptions,
   antigravityApprovalPresentation,
+  antigravityExtractToolWait,
   antigravitySubagentOutput,
   antigravityToolOutlivesPrompt,
   classifyAntigravitySubagentToolCall,
@@ -849,6 +850,40 @@ describe("Antigravity tool results", () => {
     );
   });
 
+  it("extracts normalized timer wait metadata for Antigravity schedule calls", () => {
+    const startedAtMs = Date.parse("2026-06-01T12:00:00.000Z");
+    const extract = (title: string, rawInput: Record<string, unknown>) =>
+      antigravityExtractToolWait(
+        normalizeAntigravityToolCall(
+          parseToolUpdate({
+            sessionId: "session-1",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: `call_${title}`,
+              status: "in_progress",
+              kind: "other",
+              title,
+              rawInput,
+            },
+          }).toolCall,
+        ),
+        startedAtMs,
+      );
+
+    expect(extract("Run schedule", { DurationSeconds: 90, Prompt: "Check   CI\nstatus" })).toEqual({
+      kind: "timer",
+      wakeAt: "2026-06-01T12:01:30.000Z",
+      prompt: "Check CI status",
+    });
+    expect(
+      extract("Running schedule", { CronExpression: "*/5 * * * *", Prompt: "Poll deployments" }),
+    ).toEqual({
+      kind: "timer",
+      cron: "*/5 * * * *",
+      prompt: "Poll deployments",
+    });
+    expect(extract("Run list_dir", { DurationSeconds: 90 })).toBeUndefined();
+  });
   it("removes inline images while preserving valid tool content and the local image path", () => {
     const inlineImage = "inline-image-bytes".repeat(50_000);
     const notification = {

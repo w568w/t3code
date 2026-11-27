@@ -899,6 +899,7 @@ type ThreadStatusInput = Pick<
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
   blockedOnThreadWait?: boolean | undefined;
+  blockedOnTimerWait?: boolean | undefined;
 };
 
 // Read at event time: subscribing Sidebar to terminal or modifier state re-renders every row.
@@ -1269,6 +1270,12 @@ export function resolveWorkingStartedAt(
   return resolveThreadWorkingStartedAt(thread);
 }
 
+function isBlockedOnRunWait(
+  thread: Pick<ThreadStatusInput, "blockedOnThreadWait" | "blockedOnTimerWait">,
+): boolean {
+  return thread.blockedOnThreadWait === true || thread.blockedOnTimerWait === true;
+}
+
 export function resolveThreadStatusPill(input: {
   thread: ThreadStatusInput;
 }): ThreadStatusPill | null {
@@ -1318,7 +1325,7 @@ export function resolveThreadStatusPill(input: {
 
   if (
     thread.remoteWorking ||
-    (thread.runtime?.status === "running" && thread.blockedOnThreadWait !== true) ||
+    (thread.runtime?.status === "running" && !isBlockedOnRunWait(thread)) ||
     thread.runtime?.status === "waiting"
   ) {
     return {
@@ -1348,7 +1355,7 @@ export function resolveThreadStatusPill(input: {
     dotClass: "bg-sidebar-muted-foreground",
     pulse: false,
   };
-  if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) return waiting;
+  if (thread.runtime?.status === "running" && isBlockedOnRunWait(thread)) return waiting;
 
   // A failed run goes to the inbox even while background work holds the thread.
   if (hasUnseenRunFailure(thread)) {

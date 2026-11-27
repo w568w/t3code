@@ -1893,6 +1893,73 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("SQL shells flag an active turn blocked on a timer wait", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* addRolledBackRecoveryCandidate("timer-wait");
+    const initial = yield* store.getThreadProjection(threadId);
+    const at = initial.updatedAt;
+    const baseItem = initial.turnItems.find((item) => item.type === "command_execution")!;
+    const itemBase = {
+      ...baseItem,
+      providerThreadId: baseItem.providerThreadId ?? null,
+      providerTurnId: baseItem.providerTurnId ?? null,
+      nativeItemRef: null,
+      parentItemId: null,
+    };
+    const run = {
+      ...initial.runs[0]!,
+      id: RunId.make("run:timer-wait:active"),
+      ordinal: 2,
+      status: "running" as const,
+      completedAt: null,
+    };
+    yield* store.apply({
+      id: EventId.make("event:timer-wait:run"),
+      type: "run.created",
+      threadId,
+      occurredAt: at,
+      payload: run,
+    });
+    const timerWait = {
+      ...itemBase,
+      id: TurnItemId.make("item:timer-wait:active"),
+      runId: run.id,
+      type: "dynamic_tool" as const,
+      toolName: "Run schedule",
+      wait: { kind: "timer" as const, wakeAt: "2026-06-01T12:05:00.000Z" },
+      input: { DurationSeconds: 300 },
+      status: "running" as const,
+    };
+    yield* store.apply({
+      id: EventId.make("event:timer-wait:item"),
+      type: "turn-item.updated",
+      threadId,
+      runId: run.id,
+      driver,
+      occurredAt: at,
+      payload: timerWait,
+    });
+    const listedWithTimer = (yield* store.getShellSnapshot()).threads.find(
+      (row) => row.id === threadId,
+    );
+    for (const shell of [yield* store.getThreadShell(threadId), listedWithTimer]) {
+      assert.equal(shell?.blockedOnThreadWait ?? false, false);
+      assert.equal(shell?.blockedOnTimerWait ?? false, true);
+    }
+    yield* store.apply({
+      id: EventId.make("event:timer-wait:done"),
+      type: "turn-item.updated",
+      threadId,
+      runId: run.id,
+      driver,
+      occurredAt: at,
+      payload: { ...timerWait, status: "completed" as const, completedAt: at },
+    });
+    assert.equal((yield* store.getThreadShell(threadId))?.blockedOnTimerWait ?? false, false);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 const addOrphanedRecoveryCandidate = Effect.fn("addOrphanedRecoveryCandidate")(function* (
   suffix: string,
 ) {
