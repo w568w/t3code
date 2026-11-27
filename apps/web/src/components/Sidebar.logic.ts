@@ -905,6 +905,7 @@ type ThreadStatusInput = Pick<
   | "latestRun"
   | "runtime"
   | "blockedOnThreadWait"
+  | "blockedOnTimerWait"
   | "connectionPhase"
   | "remoteWorking"
 > & {

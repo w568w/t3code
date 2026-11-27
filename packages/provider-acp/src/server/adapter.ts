@@ -14,6 +14,7 @@ import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2DynamicToolWait,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2PlanArtifact,
@@ -845,6 +846,14 @@ export interface AcpAdapterFlavor {
     sessionId: string,
     taskId: string,
   ) => Effect.Effect<string | undefined>;
+  /**
+   * Normalized passive wait metadata for a provider-native timer/schedule tool call.
+   * Returned on every tool projection using the item's stable `startedAt` timestamp.
+   */
+  readonly extractToolWait?: (
+    toolCall: AcpToolCallState,
+    startedAtMs: number,
+  ) => OrchestrationV2DynamicToolWait | undefined;
   /**
    * Finalize a settled turn held only by running commands once the session has been silent for
    * `timeout`, so a command that never reports back cannot leave the thread in Working forever.
@@ -2506,8 +2515,9 @@ function buildAcpStandardToolTurnItem(input: {
   };
   readonly toolCall: AcpToolCallState;
   readonly searchedFile: boolean;
+  readonly wait?: OrchestrationV2DynamicToolWait | undefined;
 }): OrchestrationV2TurnItem {
-  const { base, toolCall, searchedFile } = input;
+  const { base, toolCall, searchedFile, wait } = input;
   const { status, title } = base;
   const rawInput = toolCall.data.rawInput;
   const rawOutput = toolCall.data.rawOutput ?? toolCall.data.content;
@@ -2679,6 +2689,7 @@ function buildAcpStandardToolTurnItem(input: {
         ...base,
         type: "dynamic_tool",
         toolName: toolCall.title ?? toolCall.kind ?? null,
+        ...(wait === undefined ? {} : { wait }),
         input: rawInput ?? {},
         ...(rawOutput === undefined ? {} : { output: rawOutput }),
       };
@@ -5547,6 +5558,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       base,
                       toolCall,
                       searchedFile: yield* isSearchedFile(toolCall),
+                      wait: flavor.extractToolWait?.(
+                        toolCall,
+                        DateTime.toEpochMillis(base.startedAt),
+                      ),
                     });
               yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem });
               return true;
@@ -7499,6 +7514,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 toolCall,
                 context.input.runtimePolicy.cwd ?? process.cwd(),
               ),
+              wait: flavor.extractToolWait?.(toolCall, DateTime.toEpochMillis(base.startedAt)),
             });
           }
           yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem });

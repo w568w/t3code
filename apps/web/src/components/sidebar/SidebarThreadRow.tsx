@@ -42,6 +42,7 @@ import {
   AlarmClockOffIcon,
   ArrowRightLeftIcon,
   BotIcon,
+  CalendarClockIcon,
   CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
@@ -185,6 +186,9 @@ import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { visibleClock } from "~/lib/visibleClock";
 import { useThreadHasUnsentDraft } from "../../composerDraftStore";
+import { presentPendingBackgroundWork } from "@t3tools/client-runtime/state/thread-execution";
+import { NextScheduledRunLabel } from "../chat/ThreadAutomationsPanel";
+import type { SidebarThreadScheduledSummary } from "../chat/threadAutomations.logic";
 import { useThreadIntentPrefetch } from "./useThreadIntentPrefetch";
 
 // The fields thread rows show. Provider status pushes refresh `checkedAt`,
@@ -349,6 +353,7 @@ function SidebarThreadTooltip({
   branchMismatch,
   terminalStatus,
   terminalProcessCount,
+  scheduledSummary,
 }: {
   thread: SidebarThreadSummary;
   project: ProjectFaviconProject | null;
@@ -367,6 +372,7 @@ function SidebarThreadTooltip({
   } | null;
   terminalStatus: TerminalStatusIndicator | null;
   terminalProcessCount: number;
+  scheduledSummary?: SidebarThreadScheduledSummary | null | undefined;
 }) {
   const driverKind = providerEntry?.driverKind ?? null;
   const worktreePath = thread.worktreePath?.trim();
@@ -376,6 +382,7 @@ function SidebarThreadTooltip({
   const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
   const gt = useGT();
   const m = useMessages();
+  const backgroundWork = presentPendingBackgroundWork(thread.pendingBackgroundTasks, m);
   return (
     <>
       <ThreadHoverCard
@@ -490,6 +497,48 @@ function SidebarThreadTooltip({
             />
             <div className="min-w-0 truncate text-foreground/75">
               {terminalProcessLabel(terminalProcessCount, m)}
+            </div>
+          </div>
+        ) : null}
+        {backgroundWork ? (
+          <div className="flex min-w-0 items-start gap-2">
+            <CircleDotDashedIcon className="mt-0.5 size-3 shrink-0 stroke-muted-foreground" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="truncate text-foreground/80">{backgroundWork.title}</div>
+              {backgroundWork.items.length > 1 ? (
+                <ul className="m-0 list-none space-y-0.5 p-0 text-muted-foreground">
+                  {backgroundWork.items.slice(0, 4).map((item) => (
+                    <li key={item.taskId} className="truncate">
+                      {item.label}
+                    </li>
+                  ))}
+                  {backgroundWork.items.length > 4 ? (
+                    <li className="text-muted-foreground/80">
+                      <T>
+                        +<Var>{backgroundWork.items.length - 4}</Var> more
+                      </T>
+                    </li>
+                  ) : null}
+                </ul>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+        {scheduledSummary ? (
+          <div className="flex min-w-0 items-start gap-2">
+            <CalendarClockIcon className="mt-0.5 size-3 shrink-0 stroke-muted-foreground" />
+            <div className="min-w-0 flex-1 truncate text-foreground/75">
+              {scheduledSummary.count === 1 ? (
+                <T>
+                  <Var>{scheduledSummary.title}</Var> · next{" "}
+                  <NextScheduledRunLabel value={scheduledSummary.nextRunAt} />
+                </T>
+              ) : (
+                <T>
+                  <Var>{scheduledSummary.title}</Var> (+<Var>{scheduledSummary.count - 1}</Var>{" "}
+                  more) · next <NextScheduledRunLabel value={scheduledSummary.nextRunAt} />
+                </T>
+              )}
             </div>
           </div>
         ) : null}
@@ -777,6 +826,7 @@ const TOP_STATUS_ICONS = {
   failed: CircleAlertFilledIcon,
   done: CircleCheckFilledIcon,
   woke: AlarmClockFilledIcon,
+  scheduled: CalendarClockIcon,
 } as const;
 
 export function TopStatusIcon(props: {
@@ -909,7 +959,11 @@ export function resolveSidebarThreadStatus(
 }
 
 export function ThreadTopStatusLabel(props: {
-  topStatus: NonNullable<ReturnType<typeof resolveSidebarThreadStatus>["topStatus"]>;
+  topStatus: {
+    readonly label: string;
+    readonly icon: keyof typeof TOP_STATUS_ICONS;
+    readonly className: string;
+  };
   status: ThreadListStatus;
   thread: Pick<SidebarThreadSummary, "environmentId" | "goal" | "latestRun" | "runtime">;
   /** Set for a captain, whose threads can have started before its own turn. */
@@ -969,6 +1023,7 @@ type SidebarThreadRowProps = {
   sweepAction: SidebarSweepAction | null;
   snoozedUntil: string | null;
   wokeAt: string | null;
+  scheduledSummary?: SidebarThreadScheduledSummary | null | undefined;
   isActive: boolean;
   // Set on the active row only; scrolls it into view when a reveal is owed.
   revealRef?: ((row: HTMLElement, threadKey: string) => (() => void) | undefined) | undefined;
@@ -1232,7 +1287,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const { status, workingSince } = isCaptain
     ? captainRowStatus(resolvedStatus.status, thread, work)
     : { status: resolvedStatus.status, workingSince: null };
-  const topStatus =
+  const resolvedTopStatus =
     status === resolvedStatus.status
       ? resolvedStatus.topStatus
       : resolveThreadStatusPresentation(gt, {
@@ -1241,6 +1296,15 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           woke: false,
           unread: false,
         });
+  const topStatus =
+    resolvedTopStatus ??
+    (props.scheduledSummary
+      ? {
+          label: gt({ context: "thread status" })`Scheduled`,
+          icon: "scheduled" as const,
+          className: "text-muted-foreground",
+        }
+      : null);
   // One-line rows have no room for it; their hover card has the status.
   const captainLine =
     isCaptainCard || (isCaptain && (variant === "folder-multiline" || variant === "outline"))
@@ -1298,6 +1362,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       branchMismatch={branchMismatch}
       terminalStatus={terminalStatus}
       terminalProcessCount={terminalProcessCount}
+      scheduledSummary={props.scheduledSummary}
     />
   );
 
