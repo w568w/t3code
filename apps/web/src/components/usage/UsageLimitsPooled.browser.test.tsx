@@ -2,7 +2,8 @@ import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { expect, it } from "vite-plus/test";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import { describe, expect, it } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
@@ -87,4 +88,68 @@ it.each([
     default: await popoverBadge(/12% left/, "12%"),
     second: await popoverBadge(/100% left/, "100%"),
   }).toEqual({ default: defaultBadge, second: secondBadge });
+});
+
+describe("UsageLimitsPooled HTTP quota sources", () => {
+  it("renders HTTP quota accounts with pool progress bars", async () => {
+    const checkedAt = "2026-10-25T16:00:00.000Z";
+    const provider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("codebuddy"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "CodeBuddy",
+      enabled: true,
+      installed: true,
+      version: "0.164.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits: undefined,
+    };
+    const presentations = new Map([
+      [
+        EnvironmentId.make("desk"),
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: [provider],
+            usageLimitSources: [
+              {
+                id: UsageLimitSourceId.make("bridge"),
+                kind: "http" as const,
+                label: "CodeBuddy",
+                checkedAt,
+                accounts: [],
+                quotaAccounts: [
+                  {
+                    id: "cb",
+                    label: "CodeBuddy",
+                    providerInstanceId: provider.instanceId,
+                    windows: [
+                      {
+                        id: "credits",
+                        kind: "monthly" as const,
+                        label: "Credits 4,093 / 4,114",
+                        usedPercent: 1,
+                        resetsAt: "2026-11-10T16:00:00.000Z",
+                        windowDurationMins: 43_200,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    ]);
+    await using screen = await render(
+      <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+    );
+    await expect.element(screen.getByRole("heading", { name: "CodeBuddy" })).toBeVisible();
+    await expect.element(screen.getByText("99%").first()).toBeVisible();
+    await expect.element(screen.getByRole("img", { name: /Under pace/ })).toBeVisible();
+  });
 });
