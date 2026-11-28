@@ -1,0 +1,284 @@
+name: Build macOS Homebrew Cask
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional semver override (e.g. 0.1.13-nightly.20261128.1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-macos-homebrew-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-macos-zip:
+    name: Build macOS arm64 ZIP (Linux cross-pack)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      # actions/checkout runs `git submodule foreach` during auth cleanup even with
+      # submodules disabled, which fails on orphaned gitlinks in upstream's .repos/.
+      - name: Checkout
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach FETCH_HEAD
+
+      - name: Resolve build version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_REF_VALUE: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          base_version="$(jq -r '.version' apps/desktop/package.json)"
+          if [[ -n "$INPUT_VERSION" ]]; then
+            build_version="$INPUT_VERSION"
+          elif [[ "$GITHUB_REF_VALUE" == refs/tags/v* ]]; then
+            build_version="${GITHUB_REF_NAME#v}"
+          else
+            stamp="$(date -u +%Y%m%d)"
+            build_version="${base_version}-nightly.${stamp}.${GITHUB_RUN_NUMBER}"
+          fi
+          is_nightly="false"
+          if [[ "$build_version" =~ -nightly\.[0-9]{8}\.[0-9]+$ ]]; then
+            is_nightly="true"
+          fi
+          echo "build_version=$build_version" >> "$GITHUB_OUTPUT"
+          echo "is_nightly=$is_nightly" >> "$GITHUB_OUTPUT"
+          echo "Building macOS version $build_version (nightly=$is_nightly)"
+
+      - name: Setup CI dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+
+      - name: Cache prebuilt macOS native helpers and icon
+        id: macos_assets_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/macos-native-assets
+          key: macos-native-assets-v1-${{ hashFiles('native/resource-monitor/**', 'native/apple-speech/**', 'assets/nightly/icon-mac.png', 'assets/prod/icon-mac.png') }}
+
+      - name: Extract prebuilt macOS native helpers from upstream nightly release
+        if: steps.macos_assets_cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/macos-native-assets
+          python3 - <<'EOF'
+          import io, os, subprocess, urllib.request, zipfile
+
+          tag = subprocess.check_output(
+              [
+                  "gh", "release", "list", "--repo", "pingdotgg/t3code",
+                  "--limit", "15", "--json", "tagName",
+                  "--jq", '[.[] | select(.tagName | startswith("v")) | .tagName][0]',
+              ],
+              text=True,
+          ).strip()
+          if not tag:
+              raise SystemExit("Could not locate an upstream v* release in pingdotgg/t3code")
+          print(f"Using upstream release {tag} for prebuilt macOS native helpers")
+
+          asset_url = subprocess.check_output(
+              [
+                  "gh", "release", "view", tag, "--repo", "pingdotgg/t3code",
+                  "--json", "assets",
+                  "--jq", '.assets[] | select((.name | startswith("T3-Code-")) and (.name | endswith("-arm64.zip"))) | .url',
+              ],
+              text=True,
+          ).strip().splitlines()[0]
+
+          class HTTPRangeFile(io.RawIOBase):
+              def __init__(self, url: str) -> None:
+                  with urllib.request.urlopen(urllib.request.Request(url, method="HEAD")) as resp:
+                      self.url = resp.geturl()
+                      self.length = int(resp.headers["Content-Length"])
+                  self.pos = 0
+              def seekable(self) -> bool: return True
+              def readable(self) -> bool: return True
+              def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+                  if whence == io.SEEK_SET: self.pos = offset
+                  elif whence == io.SEEK_CUR: self.pos += offset
+                  elif whence == io.SEEK_END: self.pos = self.length + offset
+                  return self.pos
+              def tell(self) -> int: return self.pos
+              def read(self, size: int = -1) -> bytes:
+                  if size == 0 or self.pos >= self.length: return b""
+                  end = self.length - 1 if size < 0 else min(self.length - 1, self.pos + size - 1)
+                  req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{end}"})
+                  with urllib.request.urlopen(req) as resp:
+                      data = resp.read()
+                  self.pos += len(data)
+                  return data
+
+          targets = {
+              "Contents/Resources/resource-monitor/t3-resource-monitor": ".cache/macos-native-assets/t3-resource-monitor",
+              "Contents/Resources/apple-speech/t3-apple-speech": ".cache/macos-native-assets/t3-apple-speech",
+              "Contents/Resources/icon.icns": ".cache/macos-native-assets/icon.icns",
+          }
+          found = set()
+          with zipfile.ZipFile(HTTPRangeFile(asset_url)) as zf:
+              for info in zf.infolist():
+                  for suffix, dest in targets.items():
+                      if info.filename.endswith(suffix):
+                          with open(dest, "wb") as fh:
+                              fh.write(zf.read(info))
+                          found.add(suffix)
+                          print(f"Extracted {dest} ({os.path.getsize(dest)} bytes)")
+
+          missing = set(targets) - found
+          if missing:
+              raise SystemExit(f"Missing expected assets in upstream macOS zip: {sorted(missing)}")
+          EOF
+          chmod +x .cache/macos-native-assets/t3-resource-monitor .cache/macos-native-assets/t3-apple-speech
+
+      - name: Cache rcodesign
+        id: rcodesign_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/rcodesign
+          key: rcodesign-linux-x64-0.29.0
+
+      - name: Download rcodesign
+        if: steps.rcodesign_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/rcodesign
+          curl -fsSL "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz --strip-components=1 -C .cache/rcodesign
+          chmod +x .cache/rcodesign/rcodesign
+
+      - name: Align package versions
+        shell: bash
+        run: node scripts/update-release-package-versions.ts "${{ steps.version.outputs.build_version }}"
+
+      - name: Build JS bundle
+        shell: bash
+        env:
+          T3CODE_TELEMETRY_CHANNEL: dev
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: vp run build:desktop:bundle
+
+      - name: Build macOS arm64 ZIP on Linux
+        shell: bash
+        run: |
+          node scripts/build-macos-zip-on-linux.ts \
+            --build-version "${{ steps.version.outputs.build_version }}" \
+            --resource-monitor .cache/macos-native-assets/t3-resource-monitor \
+            --apple-speech .cache/macos-native-assets/t3-apple-speech \
+            --icon-icns .cache/macos-native-assets/icon.icns \
+            --rcodesign .cache/rcodesign/rcodesign \
+            --verbose
+
+      - name: Stage ZIP artifact
+        id: stage
+        shell: bash
+        env:
+          IS_NIGHTLY: ${{ steps.version.outputs.is_nightly }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(release/*.zip)
+          if [[ "${#zips[@]}" -ne 1 ]]; then
+            echo "Expected exactly one ZIP in release/, found ${#zips[@]}" >&2
+            ls -la release/ || true
+            exit 1
+          fi
+          asset_name="T3-Code-arm64.zip"
+          if [[ "$IS_NIGHTLY" == "true" ]]; then
+            asset_name="T3-Code-Nightly-arm64.zip"
+          fi
+          mkdir -p dist-macos
+          cp "${zips[0]}" "dist-macos/${asset_name}"
+          (cd dist-macos && sha256sum "${asset_name}" > SHA256SUMS.txt)
+          echo "asset_name=${asset_name}" >> "$GITHUB_OUTPUT"
+          ls -lh dist-macos/
+          cat dist-macos/SHA256SUMS.txt
+
+      - name: Upload macOS ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-zip-arm64
+          path: dist-macos/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish rolling Homebrew release
+        if: steps.version.outputs.is_nightly == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_VERSION: ${{ steps.version.outputs.build_version }}
+          ASSET_NAME: ${{ steps.stage.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          notes=$(cat <<EOF
+          Automated macOS (Apple Silicon) nightly build \`${BUILD_VERSION}\` from commit \`${GITHUB_SHA::10}\`.
+
+          ### Install via Homebrew
+          \`\`\`bash
+          brew tap ${GITHUB_REPOSITORY} https://github.com/${GITHUB_REPOSITORY}
+          brew install --cask ${GITHUB_REPOSITORY}/t3code-fork
+          \`\`\`
+
+          ### Upgrade to latest nightly
+          \`\`\`bash
+          brew upgrade --cask --greedy ${GITHUB_REPOSITORY}/t3code-fork
+          \`\`\`
+          EOF
+          )
+          if gh release view macos-nightly >/dev/null 2>&1; then
+            gh release upload macos-nightly "dist-macos/${ASSET_NAME}" dist-macos/SHA256SUMS.txt --clobber
+            gh release edit macos-nightly \
+              --target "${GITHUB_SHA}" \
+              --title "T3 Code macOS Nightly (${BUILD_VERSION})" \
+              --notes "$notes"
+          else
+            gh release create macos-nightly "dist-macos/${ASSET_NAME}" dist-macos/SHA256SUMS.txt \
+              --target "${GITHUB_SHA}" \
+              --title "T3 Code macOS Nightly (${BUILD_VERSION})" \
+              --notes "$notes" \
+              --prerelease
+          fi
+
+      - name: Publish tagged macOS release
+        if: startsWith(github.ref, 'refs/tags/v') && steps.version.outputs.is_nightly != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          BUILD_VERSION: ${{ steps.version.outputs.build_version }}
+          ASSET_NAME: ${{ steps.stage.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist-macos/${ASSET_NAME}" dist-macos/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" "dist-macos/${ASSET_NAME}" dist-macos/SHA256SUMS.txt \
+              --title "T3 Code ${BUILD_VERSION}" \
+              --notes "Automated macOS (Apple Silicon) ZIP build for \`${BUILD_VERSION}\`." \
+              --prerelease
+          fi
