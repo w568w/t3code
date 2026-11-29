@@ -74,9 +74,19 @@ export function deriveRunWaitKind(input: {
   if (input.activeRun?.status !== "running") return null;
   let hasThreadWait = false;
   let hasTimerWait = false;
+  let hasTimerBlocker = false;
   for (const item of input.turnItems) {
+    if (item.runId !== input.activeRun.id) continue;
+    // Active text streams or starting native subagents keep an async timer wait in Working.
     if (
-      item.runId !== input.activeRun.id ||
+      ((item.type === "reasoning" || item.type === "assistant_message") &&
+        item.status === "running") ||
+      (item.type === "subagent" && item.origin !== "app_owned" && item.status === "pending")
+    ) {
+      hasTimerBlocker = true;
+      continue;
+    }
+    if (
       !EXECUTION_TURN_ITEM_TYPES.has(item.type) ||
       (item.status !== "running" && item.status !== "waiting") ||
       // App-owned rows track the child, including the child a blocking delegate is waiting for.
@@ -96,12 +106,17 @@ export function deriveRunWaitKind(input: {
       continue;
     }
     if (item.wait?.kind === "timer") {
-      hasTimerWait = true;
+      if (item.status === "waiting") {
+        hasTimerWait = true;
+      } else {
+        hasTimerBlocker = true;
+      }
       continue;
     }
     return null;
   }
-  return hasThreadWait ? "thread" : hasTimerWait ? "timer" : null;
+  if (hasThreadWait) return "thread";
+  return hasTimerWait && !hasTimerBlocker ? "timer" : null;
 }
 
 export function deriveBlockedOnThreadWait(input: {

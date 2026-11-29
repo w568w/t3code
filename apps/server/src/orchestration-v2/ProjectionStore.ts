@@ -9435,11 +9435,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ? sql``
           : sql`
         -- Preserve the pending-item partial index; read other work only from running runs.
+        -- Strip large streaming bodies from text rows; shell reads only inspect their type/status.
         UNION ALL
-        SELECT i.thread_id, i.payload_json, NULL AS owning_provider_instance_id
+        SELECT
+          i.thread_id,
+          CASE
+            WHEN i.type IN ('reasoning', 'assistant_message')
+              THEN json_set(i.payload_json, '$.text', '')
+            ELSE i.payload_json
+          END AS payload_json,
+          NULL AS owning_provider_instance_id
         FROM orchestration_v2_projection_turn_items i
         WHERE i.run_id IN (SELECT value FROM json_each(${encodeIdList(activeRunIds)}))
-          AND i.type IN ('file_change', 'file_search', 'web_search', 'compaction')
+          AND i.type IN ('file_change', 'file_search', 'web_search', 'compaction', 'reasoning', 'assistant_message')
           AND i.status IN ('running', 'waiting')
       `
       }

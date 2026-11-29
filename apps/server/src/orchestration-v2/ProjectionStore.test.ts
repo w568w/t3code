@@ -1973,7 +1973,7 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
       toolName: "Run schedule",
       wait: { kind: "timer" as const, wakeAt: "2026-06-01T12:05:00.000Z" },
       input: { DurationSeconds: 300 },
-      status: "running" as const,
+      status: "waiting" as const,
     };
     yield* updateItem(timerWait);
     const listedWithTimer = (yield* store.getShellSnapshot()).threads.find(
