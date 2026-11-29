@@ -1929,7 +1929,7 @@ it.effect("SQL shells flag an active turn blocked on a timer wait", () =>
       toolName: "Run schedule",
       wait: { kind: "timer" as const, wakeAt: "2026-06-01T12:05:00.000Z" },
       input: { DurationSeconds: 300 },
-      status: "running" as const,
+      status: "waiting" as const,
     };
     yield* store.apply({
       id: EventId.make("event:timer-wait:item"),

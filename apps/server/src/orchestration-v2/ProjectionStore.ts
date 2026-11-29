@@ -10978,8 +10978,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         -- Preserve the pending-item partial index; read other work only from running runs.
         -- The run lookup supplies thread_id so live items seek active_run_idx instead of
         -- walking every settled item of the run. Its status IN term must match the index exactly.
+        -- Strip large streaming bodies from text rows; shell reads only inspect their type/status.
         UNION ALL
-        SELECT i.thread_id, i.payload_json, NULL AS owning_provider_instance_id,
+        SELECT
+          i.thread_id,
+          CASE
+            WHEN i.type IN ('reasoning', 'assistant_message')
+              THEN json_set(i.payload_json, '$.text', '')
+            ELSE i.payload_json
+          END AS payload_json,
+          NULL AS owning_provider_instance_id,
           0 AS owed_delivery
         FROM (SELECT DISTINCT value FROM json_each(${encodeIdList(activeRunIds)})) active
         CROSS JOIN orchestration_v2_projection_runs active_run ON active_run.run_id = active.value
@@ -10987,7 +10995,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
           ON i.thread_id = active_run.thread_id AND i.run_id = active_run.run_id
         WHERE i.status IN ('pending', 'running', 'waiting')
-          AND i.type IN ('file_change', 'file_search', 'web_search', 'compaction')
+          AND i.type IN ('file_change', 'file_search', 'web_search', 'compaction', 'reasoning', 'assistant_message')
           AND i.status IN ('running', 'waiting')
       `
       }

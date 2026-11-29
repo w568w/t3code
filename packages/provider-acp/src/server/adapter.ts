@@ -253,6 +253,9 @@ const ACP_TEXT_FLUSH_INTERVAL: Duration.Input = "50 millis";
 // Subagent messages are stored as finished, so they skip the server's paragraph
 // throttle and every snapshot is persisted. Match that throttle's 400 ms cadence.
 const ACP_SUBAGENT_TEXT_FLUSH_INTERVAL: Duration.Input = "400 millis";
+// Antigravity can keep `session/prompt` open while a timer wait is armed and emit
+// `usage_update` ~400-600 ms before the final text chunk; wait briefly before marking idle.
+const ACP_TIMER_WAIT_IDLE_DEBOUNCE: Duration.Input = "2 seconds";
 
 // Output of the running prompt. Session metadata and unknown updates do not reset its timeout.
 const ACP_PROMPT_ACTIVITY_UPDATES: ReadonlySet<string> = new Set([
@@ -2201,6 +2204,17 @@ interface ActiveAcpTurn {
   unsettledReplyVerifyFiber: Fiber.Fiber<void> | undefined;
   /** `replyEndsWithUsageUpdate`: output arrived and its closing `usage_update` has not. */
   replyOpen: boolean;
+  /**
+   * True while the root agent is idle on open timer-wait tools. We reuse the timer tool's
+   * `waiting` vs `running` status to convey turn-level idle without changing contracts.
+   */
+  timerWaitIdle: boolean;
+  /** Bumped whenever a pending timer-wait idle transition is armed or cancelled. */
+  timerWaitIdleGeneration: number;
+  /** Active debounce fiber for transitioning timer-wait tools to `waiting`. */
+  timerWaitIdleFiber: Fiber.Fiber<void> | undefined;
+  /** True after `usage_update` until non-text work (`tool_call`, thought, steer) resumes. */
+  timerWaitSettleArmed: boolean;
   /** The agent's own id for this turn's prompt, from `forkFromTurn.nativeTurnId`. */
   nativePromptId: string | undefined;
   /** Clock millis of the prompt's last progress, for `promptInactivityTimeout`. */
@@ -6691,7 +6705,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* rearmDeferredFinalize(context);
             return;
           }
-          const status =
+          const rawStatus =
             stoppedStatus ??
             (flavor.isCancelledToolCall === undefined
               ? stoppedToolStatus(context, toolCall)
@@ -6712,6 +6726,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           };
           const startedAt = context.toolStartedAt.get(toolCall.toolCallId) ?? now;
           context.toolStartedAt.set(toolCall.toolCallId, startedAt);
+          const wait = flavor.extractToolWait?.(toolCall, DateTime.toEpochMillis(startedAt));
+          const status =
+            rawStatus === "running" && wait?.kind === "timer" && context.timerWaitIdle
+              ? ("waiting" as const)
+              : rawStatus;
           const completedAt = completedAtForStatus(status, now);
           const title = toolCall.title ?? null;
           yield* emitProviderEvent({
@@ -6992,7 +7011,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               monitorCommand,
               projectAsCommandExecution,
               inputVariant,
-              wait: flavor.extractToolWait?.(toolCall, DateTime.toEpochMillis(base.startedAt)),
+              wait,
             });
           }
           yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem });
@@ -7006,6 +7025,81 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* reconcileOutlivingSubagents(context);
           }
           yield* rearmDeferredFinalize(context);
+        });
+
+        const hasRunningTimerWaitTool = (context: ActiveAcpTurn): boolean => {
+          if (flavor.extractToolWait === undefined) return false;
+          for (const tool of context.tools.values()) {
+            if (toolStatus(tool.status) !== "running") continue;
+            const startedAt = context.toolStartedAt.get(tool.toolCallId);
+            if (startedAt === undefined) continue;
+            if (flavor.extractToolWait(tool, DateTime.toEpochMillis(startedAt))?.kind === "timer") {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        const setTimerWaitIdle = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          nextIdle: boolean,
+        ) {
+          if (flavor.extractToolWait === undefined) return;
+          if (nextIdle === context.timerWaitIdle) return;
+          context.timerWaitIdle = nextIdle;
+          for (const tool of context.tools.values()) {
+            if (toolStatus(tool.status) !== "running") continue;
+            const startedAt = context.toolStartedAt.get(tool.toolCallId);
+            if (startedAt === undefined) continue;
+            if (flavor.extractToolWait(tool, DateTime.toEpochMillis(startedAt))?.kind !== "timer") {
+              continue;
+            }
+            yield* emitTool(context, tool, nextIdle ? "waiting" : "running");
+          }
+        });
+
+        const cancelTimerWaitIdleFiber = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          context.timerWaitIdleGeneration += 1;
+          const fiber = context.timerWaitIdleFiber;
+          context.timerWaitIdleFiber = undefined;
+          if (fiber !== undefined) {
+            yield* Fiber.interrupt(fiber).pipe(Effect.forkDetach, Effect.asVoid);
+          }
+        });
+
+        const markTimerWaitActive = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          context.timerWaitSettleArmed = false;
+          yield* cancelTimerWaitIdleFiber(context);
+          yield* setTimerWaitIdle(context, false);
+        });
+
+        const scheduleTimerWaitIdle = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          if (flavor.extractToolWait === undefined) return;
+          if (context.finalized || context.interrupted || !hasRunningTimerWaitTool(context)) return;
+          context.timerWaitSettleArmed = true;
+          yield* cancelTimerWaitIdleFiber(context);
+          const generation = context.timerWaitIdleGeneration;
+          context.timerWaitIdleFiber = yield* Effect.gen(function* () {
+            yield* Effect.sleep(ACP_TIMER_WAIT_IDLE_DEBOUNCE);
+            const stillCurrent = () =>
+              !context.finalized &&
+              !context.interrupted &&
+              openAgentRequests.size === 0 &&
+              agentRequests.size === 0 &&
+              context.timerWaitIdleGeneration === generation &&
+              hasRunningTimerWaitTool(context);
+            if (!stillCurrent()) return;
+            const pendingReply =
+              flavor.hasPendingReply !== undefined
+                ? yield* flavor.hasPendingReply(context.nativeThreadId)
+                : false;
+            if (!stillCurrent() || pendingReply) return;
+            context.timerWaitIdleFiber = undefined;
+            context.replyOpen = false;
+            yield* closeTextStreams(context);
+            yield* setTimerWaitIdle(context, true);
+            yield* rearmDeferredFinalize(context);
+          }).pipe(Effect.forkIn(sessionScope));
         });
 
         /**
@@ -7839,6 +7933,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             if (flavor.replyEndsWithUsageUpdate === true) {
                               context.replyOpen = true;
                               yield* cancelUnsettledReplyVerification(context);
+                              yield* markTimerWaitActive(context);
                             }
                             context.steerBoundary?.onReplyResumed?.();
                             yield* rearmDeferredFinalize(context);
@@ -7963,6 +8058,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (update.sessionUpdate === "usage_update") {
                 context.replyOpen = false;
                 yield* reconcileOutlivingSubagents(context);
+                yield* scheduleTimerWaitIdle(context);
                 yield* rearmDeferredFinalize(context);
                 yield* scheduleUnsettledReplyVerification(context);
               } else if (acpRootSessionUpdateIngestsOutput(notification)) {
@@ -7979,6 +8075,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if (!isRunningCommandProgress) {
                   context.replyOpen = true;
                   yield* cancelUnsettledReplyVerification(context);
+                  if (
+                    (update.sessionUpdate === "agent_message_chunk" ||
+                      update.sessionUpdate === "agent_message") &&
+                    context.timerWaitSettleArmed
+                  ) {
+                    yield* setTimerWaitIdle(context, false);
+                    yield* scheduleTimerWaitIdle(context);
+                  } else {
+                    yield* markTimerWaitActive(context);
+                  }
                 }
               }
             }
@@ -10947,6 +11053,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (watchdog !== undefined) {
             yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
           }
+          yield* cancelTimerWaitIdleFiber(context);
           const directStopQuarantine = yield* Ref.get(stoppedRunQuarantine);
           if (flavor.subagentsIdleOnTurnCompletion === true) {
             for (const subagent of context.subagents.values()) {
@@ -12030,12 +12137,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     if (!pendingReply && !pendingSteerReply) {
                       yield* settlePendingPromptSteers(context, status);
                     }
+                    context.replyOpen = false;
                     yield* closeTextStreams(context);
                     yield* schedulePostSettleHoldExpiry(context);
                     if (pendingReply || pendingSteerReply) {
                       context.replyOpen = true;
+                      yield* markTimerWaitActive(context);
                       context.steerBoundary?.onReplyResumed?.();
                       if (pendingReply) yield* scheduleDeferredFinalize(context);
+                    } else {
+                      context.timerWaitSettleArmed = false;
+                      yield* cancelTimerWaitIdleFiber(context);
+                      yield* setTimerWaitIdle(context, true);
                     }
                     yield* (
                       options.testHooks?.afterPromptSettledWithBackgroundWork?.() ?? Effect.void
@@ -12370,6 +12483,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               unsettledReplyVerifyGeneration: 0,
               unsettledReplyVerifyFiber: undefined,
               replyOpen: false,
+              timerWaitIdle: false,
+              timerWaitIdleGeneration: 0,
+              timerWaitIdleFiber: undefined,
+              timerWaitSettleArmed: false,
               nativePromptId: undefined,
               lastProgressAt: 0,
               lastBackgroundProgressTokens: undefined,
@@ -12531,6 +12648,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               context.promptSettledStatus = "completed";
               // The replayed reply ended before the prompt counted as settled.
               yield* runtimeCallbackPermit.withPermit(reconcileOutlivingSubagents(context));
+              if (!context.replyOpen && !context.finalized && !context.interrupted) {
+                context.timerWaitSettleArmed = false;
+                yield* cancelTimerWaitIdleFiber(context);
+                yield* setTimerWaitIdle(context, true);
+              }
               if (drainedWakeCount === 0) {
                 if (continuationWasRequested && defersFinalizeForBackgroundWork) {
                   if (flavor.replyEndsWithUsageUpdate === true) {
@@ -12728,6 +12850,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const wasPromptSettled = context.promptSettled;
                   context.promptSettled = false;
                   context.promptSettledStatus = null;
+                  yield* markTimerWaitActive(context);
                   context.backgroundFinalizeGeneration += 1;
                   yield* cancelUnsettledReplyVerification(context);
                   context.promptSentAt = yield* Clock.currentTimeMillis;

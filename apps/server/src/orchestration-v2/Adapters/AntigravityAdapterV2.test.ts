@@ -20,6 +20,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { deriveRunWaitKind } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   compactDynamicToolOutput,
   htmlRenderFromToolItem,
@@ -2534,18 +2535,70 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         });
       yield* startTurn(1, false);
       const settled = yield* throughPromptSettled;
-      const scheduleItem = settled.findLast(
+      const initialSchedule = settled.findLast(
         (event) =>
           event.type === "turn_item.updated" &&
           event.turnItem.nativeItemRef?.nativeId === "call_schedule",
       );
       assert.isTrue(
-        scheduleItem?.type === "turn_item.updated" &&
-          scheduleItem.turnItem.type === "dynamic_tool" &&
-          scheduleItem.turnItem.wait?.kind === "timer" &&
-          scheduleItem.turnItem.wait.prompt === "Continue the task" &&
-          scheduleItem.turnItem.wait.wakeAt !== undefined,
-        "scheduled wake turn item carries normalized timer wait metadata",
+        initialSchedule?.type === "turn_item.updated" &&
+          initialSchedule.turnItem.status === "running",
+        "scheduled wake stays running (not waiting) while the prompt is still active",
+      );
+      const waitingEvents = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+          event.turnItem.status === "waiting",
+      );
+      const settledSchedule = waitingEvents.at(-1);
+      assert.isTrue(
+        settledSchedule?.type === "turn_item.updated" &&
+          settledSchedule.turnItem.type === "dynamic_tool" &&
+          settledSchedule.turnItem.status === "waiting" &&
+          settledSchedule.turnItem.wait?.kind === "timer" &&
+          settledSchedule.turnItem.wait.prompt === "Continue the task" &&
+          settledSchedule.turnItem.wait.wakeAt !== undefined,
+        "scheduled wake flips to waiting once the prompt settles with no active reply",
+      );
+      // A post-settle reply while the schedule is still open returns the timer to running,
+      // then back to waiting once usage_update closes the reply.
+      yield* send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Handling a wake while schedule stays armed." },
+      });
+      const resumedEvents = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+          event.turnItem.status === "running",
+      );
+      assert.isAbove(resumedEvents.length, 0);
+      yield* send(usage);
+      // Real agy often flushes a trailing text chunk ~400-600ms after usage_update with no second usage_update.
+      yield* TestClock.adjust("500 millis");
+      yield* send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: " All clear." },
+      });
+      yield* TestClock.adjust("2 seconds");
+      const waitingAgainEvents = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+          event.turnItem.status === "waiting",
+      );
+      assert.isAbove(waitingAgainEvents.length, 0);
+      const closedReply = waitingAgainEvents.findLast(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message",
+      );
+      assert.isTrue(
+        closedReply?.type === "turn_item.updated" &&
+          closedReply.turnItem.type === "assistant_message" &&
+          closedReply.turnItem.status === "completed" &&
+          closedReply.turnItem.text.includes("All clear."),
+        "trailing chunk stays in the same assistant message and closes before timer enters waiting",
       );
       yield* TestClock.adjust("61 minutes");
       yield* send({
@@ -2568,6 +2621,266 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       assert.lengthOf(offers, 0);
     }).pipe(Effect.provide(layerSession)),
   );
+  // Real agy acp keeps session/prompt open for the full lifetime of a schedule/cron and emits
+  // usage_update ~400-600ms before the final assistant text chunk.
+  it.effect(
+    "flips an unresolved scheduled prompt to waiting after usage_update + trailing chunk, and back to working across wakes",
+    () =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand(
+          {},
+          undefined,
+          { agentVersion: "1.5.11", holdsFirstPrompt: true },
+          {
+            initialToolCalls: [
+              {
+                sessionUpdate: "tool_call",
+                toolCallId: "call_schedule",
+                kind: "other",
+                title: "Run schedule",
+                status: "in_progress",
+                rawInput: { CronExpression: "*/20 * * * *", Prompt: "Check status" },
+              },
+            ],
+          },
+        );
+        const { usage, send, startTurn, until } = opened;
+        yield* startTurn(1, false);
+        const itemsById = new Map<
+          string,
+          Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn_item.updated" }>["turnItem"]
+        >();
+        const recordItems = (batch: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) => {
+          for (const event of batch) {
+            if (event.type === "turn_item.updated")
+              itemsById.set(event.turnItem.id, event.turnItem);
+          }
+        };
+        const initial = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "assistant_message",
+        );
+        recordItems(initial);
+        const runId = RunId.make("run-antigravity-wake-1");
+        assert.isNull(
+          deriveRunWaitKind({
+            activeRun: { id: runId, status: "running" },
+            turnItems: [...itemsById.values()],
+          }),
+          "active streaming keeps the run in Working before the settle window expires",
+        );
+        // Trailing chunk arrives 500ms after the prompt's usage_update (prompt never resolves).
+        yield* TestClock.adjust("500 millis");
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: " Waiting for next tick." },
+        });
+        yield* TestClock.adjust("2 seconds");
+        const enteredWaiting = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+            event.turnItem.status === "waiting",
+        );
+        recordItems(enteredWaiting);
+        assert.equal(
+          deriveRunWaitKind({
+            activeRun: { id: runId, status: "running" },
+            turnItems: [...itemsById.values()],
+          }),
+          "timer",
+          "unresolved scheduled prompt enters Waiting once the closing reply settles",
+        );
+        // Cron wakes up: usage_update followed ~15ms later by a tool call cancels idle settle
+        // and keeps the run in Working even across a 60s thinking pause after the tool completes.
+        yield* send(usage);
+        yield* TestClock.adjust("15 millis");
+        yield* send({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_check",
+          kind: "execute",
+          title: "Ran command",
+          status: "in_progress",
+          rawInput: { CommandLine: "nvidia-smi" },
+        });
+        const resumed = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+            event.turnItem.status === "running",
+        );
+        recordItems(resumed);
+        yield* send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_check",
+          status: "completed",
+        });
+        const checkDone = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call_check" &&
+            event.turnItem.status === "completed",
+        );
+        recordItems(checkDone);
+        yield* TestClock.adjust("60 seconds");
+        assert.isNull(
+          deriveRunWaitKind({
+            activeRun: { id: runId, status: "running" },
+            turnItems: [...itemsById.values()],
+          }),
+          "LLM thinking silence after a tool call stays in Working",
+        );
+        // Agent posts its cron summary (usage_update + trailing chunk) and returns to Waiting.
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Check complete." },
+        });
+        yield* send(usage);
+        yield* TestClock.adjust("500 millis");
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: " Next check in 20m." },
+        });
+        yield* TestClock.adjust("2 seconds");
+        const waitingAgain = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+            event.turnItem.status === "waiting",
+        );
+        recordItems(waitingAgain);
+        assert.equal(
+          deriveRunWaitKind({
+            activeRun: { id: runId, status: "running" },
+            turnItems: [...itemsById.values()],
+          }),
+          "timer",
+        );
+        // A trailing chunk arriving even after the 2s window expired flips back to Working
+        // briefly, then settles back into Waiting without needing a second usage_update.
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Late footnote." },
+        });
+        const lateRunning = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+            event.turnItem.status === "running",
+        );
+        recordItems(lateRunning);
+        assert.isNull(
+          deriveRunWaitKind({
+            activeRun: { id: runId, status: "running" },
+            turnItems: [...itemsById.values()],
+          }),
+        );
+        yield* TestClock.adjust("2 seconds");
+        const settledAfterLateChunk = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+            event.turnItem.status === "waiting",
+        );
+        recordItems(settledAfterLateChunk);
+        assert.equal(
+          deriveRunWaitKind({
+            activeRun: { id: runId, status: "running" },
+            turnItems: [...itemsById.values()],
+          }),
+          "timer",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("keeps a run working while a schedule and detached subagent coexist", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-antigravity-kids-" });
+      const records = (conversationId: string, kind: string) =>
+        path.join(profile, "antigravity-acp", "brain", conversationId, ".system_generated", kind);
+      const write = (directory: string, name: string, value: unknown) =>
+        fileSystem
+          .makeDirectory(directory, { recursive: true })
+          .pipe(
+            Effect.andThen(
+              fileSystem.writeFileString(path.join(directory, name), JSON.stringify(value)),
+            ),
+          );
+      yield* write(records("mock-session-1", "subagents"), "child-1.json", {});
+      yield* write(records("child-1", "messages"), "launch.json", {
+        sender: "mock-session-1",
+        sourceMetadata: { tool: { toolCall: { id: "call_research", name: "invoke_subagent" } } },
+      });
+      const { usage, send, startTurn, until, throughPromptSettled } =
+        yield* openSessionWithRunningCommand({}, profile, undefined, {
+          initialToolCalls: [
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_schedule",
+              kind: "other",
+              title: "Run schedule",
+              status: "in_progress",
+              rawInput: { DurationSeconds: 3600, Prompt: "Check in later" },
+            },
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_research",
+              kind: "other",
+              title: "Run invoke_subagent",
+              status: "completed",
+              rawInput: { TypeName: "research", Role: "Researcher", Prompt: "Read it" },
+            },
+          ],
+        });
+      yield* startTurn(1, false);
+      const settled = yield* throughPromptSettled;
+      const timerWaiting = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+          event.turnItem.status === "waiting",
+      );
+      const itemsById = new Map<
+        string,
+        Extract<(typeof settled)[number], { type: "turn_item.updated" }>["turnItem"]
+      >();
+      const recordItems = (batch: ReadonlyArray<(typeof settled)[number]>) => {
+        for (const event of batch) {
+          if (event.type === "turn_item.updated") itemsById.set(event.turnItem.id, event.turnItem);
+        }
+      };
+      recordItems(settled);
+      recordItems(timerWaiting);
+      const runId = RunId.make("run-antigravity-wake-1");
+      assert.isNull(
+        deriveRunWaitKind({
+          activeRun: { id: runId, status: "running" },
+          turnItems: [...itemsById.values()],
+        }),
+        "active detached subagent keeps the run in Working even once the root timer is waiting",
+      );
+      // Once the subagent reports and usage_update idles it, the run enters timer Waiting.
+      yield* write(records("mock-session-1", "messages"), "report.json", { sender: "child-1" });
+      yield* send(usage);
+      const childIdled = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "subagent" &&
+          event.turnItem.status === "idle",
+      );
+      recordItems(childIdled);
+      assert.equal(
+        deriveRunWaitKind({
+          activeRun: { id: runId, status: "running" },
+          turnItems: [...itemsById.values()],
+        }),
+        "timer",
+      );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   // Command 2 finishes during reply 1; agy dequeues command 2 after reply 1's usage_update and
   // needs >3 s before streaming reply 2. Wait for reply 2 (bounded by the 2-minute quiet limit),
   // but still finalize at 3 s when both commands were batched into reply 1.
