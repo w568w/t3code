@@ -20,16 +20,18 @@ describe("backgroundWorkHoldsCompletion", () => {
 });
 
 describe("deriveRunWaitKind", () => {
-  it("distinguishes thread waits from timer waits and yields to active execution tools", () => {
+  it("distinguishes thread waits from passive timer waits and yields to active work", () => {
     const activeRun = { id: "run-1" as never, status: "running" as const };
     const base = { runId: activeRun.id, status: "running" as const };
-    const timer = {
+    const timerWaiting = {
       ...base,
+      status: "waiting" as const,
       type: "dynamic_tool" as const,
       toolName: "Run schedule",
       wait: { kind: "timer" as const, wakeAt: "2026-06-01T12:05:00.000Z", prompt: "Check build" },
       input: {},
     };
+    const timerRunning = { ...timerWaiting, status: "running" as const };
     const threadWait = {
       ...base,
       type: "dynamic_tool" as const,
@@ -37,17 +39,41 @@ describe("deriveRunWaitKind", () => {
       input: { threadId: "child-1" },
     };
     const cmd = { ...base, type: "command_execution" as const, input: "pnpm test" };
+    const reasoning = { ...base, type: "reasoning" as const, text: "Thinking..." };
+    const pendingNativeSubagent = {
+      ...base,
+      status: "pending" as const,
+      type: "subagent" as const,
+      origin: "provider_native" as const,
+    };
 
-    expect(deriveRunWaitKind({ activeRun, turnItems: [timer as never] })).toBe("timer");
-    expect(deriveBlockedOnThreadWait({ activeRun, turnItems: [timer as never] })).toBe(false);
+    expect(deriveRunWaitKind({ activeRun, turnItems: [timerWaiting as never] })).toBe("timer");
+    expect(deriveRunWaitKind({ activeRun, turnItems: [timerRunning as never] })).toBeNull();
+    expect(deriveBlockedOnThreadWait({ activeRun, turnItems: [timerWaiting as never] })).toBe(
+      false,
+    );
     expect(deriveRunWaitKind({ activeRun, turnItems: [threadWait as never] })).toBe("thread");
     expect(deriveBlockedOnThreadWait({ activeRun, turnItems: [threadWait as never] })).toBe(true);
-    expect(deriveRunWaitKind({ activeRun, turnItems: [timer as never, threadWait as never] })).toBe(
-      "thread",
-    );
-    expect(deriveRunWaitKind({ activeRun, turnItems: [timer as never, cmd as never] })).toBeNull();
     expect(
-      deriveRunWaitKind({ activeRun, turnItems: [{ ...timer, status: "completed" } as never] }),
+      deriveRunWaitKind({ activeRun, turnItems: [timerRunning as never, threadWait as never] }),
+    ).toBe("thread");
+    expect(
+      deriveRunWaitKind({ activeRun, turnItems: [timerWaiting as never, cmd as never] }),
+    ).toBeNull();
+    expect(
+      deriveRunWaitKind({ activeRun, turnItems: [timerWaiting as never, reasoning as never] }),
+    ).toBeNull();
+    expect(
+      deriveRunWaitKind({
+        activeRun,
+        turnItems: [timerWaiting as never, pendingNativeSubagent as never],
+      }),
+    ).toBeNull();
+    expect(
+      deriveRunWaitKind({
+        activeRun,
+        turnItems: [{ ...timerWaiting, status: "completed" } as never],
+      }),
     ).toBeNull();
   });
 });

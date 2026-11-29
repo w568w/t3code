@@ -36,6 +36,7 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { deriveRunWaitKind } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   compactDynamicToolOutput,
   htmlRenderFromToolItem,
@@ -1952,17 +1953,53 @@ describe("AntigravityAdapter work after the prompt ends", () => {
           ],
         },
       );
+      const awaitScheduleStatus = (cursor: number, status: OrchestrationV2TurnItem["status"]) =>
+        agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            agy.harness.events().lastIndexOf(event) >= cursor &&
+            event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+            event.turnItem.status === status,
+          `call_schedule ${status}`,
+        );
       const turn = yield* agy.thread.startTurn("chart");
       yield* agy.awaitPromptSettled();
-      const scheduleItem = agy.harness
-        .turnItems(turn)
-        .find((item) => item.nativeItemRef?.nativeId === "call_schedule");
+      const initialSchedule = agy.harness
+        .eventsOf("turn_item.updated")
+        .find((event) => event.turnItem.nativeItemRef?.nativeId === "call_schedule");
       assert.isTrue(
-        scheduleItem?.type === "dynamic_tool" &&
-          scheduleItem.wait?.kind === "timer" &&
-          scheduleItem.wait.prompt === "Continue the task" &&
-          scheduleItem.wait.wakeAt !== undefined,
-        "scheduled wake turn item carries normalized timer wait metadata",
+        initialSchedule?.turnItem.status === "running",
+        "scheduled wake stays running (not waiting) while the prompt is still active",
+      );
+      const settledSchedule = (yield* awaitScheduleStatus(0, "waiting")).turnItem;
+      assert.isTrue(
+        settledSchedule.type === "dynamic_tool" &&
+          settledSchedule.status === "waiting" &&
+          settledSchedule.wait?.kind === "timer" &&
+          settledSchedule.wait.prompt === "Continue the task" &&
+          settledSchedule.wait.wakeAt !== undefined,
+        "scheduled wake flips to waiting once the prompt settles with no active reply",
+      );
+      // A post-settle reply while the schedule is still open returns the timer to running,
+      // then back to waiting once usage_update closes the reply.
+      const beforeResume = agy.harness.events().length;
+      yield* agy.send(u.msg("Handling a wake while schedule stays armed."));
+      yield* awaitScheduleStatus(beforeResume, "running");
+      const beforeRewait = agy.harness.events().length;
+      yield* agy.send(AGY_USAGE);
+      // Real agy often flushes a trailing text chunk ~400-600ms after usage_update with no second usage_update.
+      yield* TestClock.adjust("500 millis");
+      yield* agy.send(u.msg(" All clear."));
+      yield* TestClock.adjust("2 seconds");
+      yield* awaitScheduleStatus(beforeRewait, "waiting");
+      const closedReply = agy.harness
+        .turnItems(turn)
+        .findLast((item) => item.type === "assistant_message");
+      assert.isTrue(
+        closedReply?.type === "assistant_message" &&
+          closedReply.status === "completed" &&
+          closedReply.text.includes("All clear."),
+        "trailing chunk stays in the same assistant message and closes before timer enters waiting",
       );
       yield* TestClock.adjust("61 minutes");
       yield* agy.send({
@@ -1980,6 +2017,200 @@ describe("AntigravityAdapter work after the prompt ends", () => {
         "the wake reply stays in the run",
       );
       assert.lengthOf(agy.offers, 0);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  // Real agy acp keeps session/prompt open for the full lifetime of a schedule/cron and emits
+  // usage_update ~400-600ms before the final assistant text chunk.
+  it.effect(
+    "flips an unresolved scheduled prompt to waiting after usage_update + trailing chunk, and back to working across wakes",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.5.11",
+            holdsFirstPrompt: true,
+            initialToolCalls: [
+              {
+                sessionUpdate: "tool_call",
+                toolCallId: "call_schedule",
+                kind: "other",
+                title: "Run schedule",
+                status: "in_progress",
+                rawInput: { CronExpression: "*/20 * * * *", Prompt: "Check status" },
+              },
+            ],
+          },
+        );
+        const awaitScheduleStatus = (cursor: number, status: OrchestrationV2TurnItem["status"]) =>
+          agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (event) =>
+              agy.harness.events().lastIndexOf(event) >= cursor &&
+              event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+              event.turnItem.status === status,
+            `call_schedule ${status}`,
+          );
+        const turn = yield* agy.thread.startTurn("chart");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) => event.turnItem.type === "assistant_message",
+          "initial assistant message",
+        );
+        assert.isNull(
+          deriveRunWaitKind({
+            activeRun: { id: turn.runId, status: "running" },
+            turnItems: agy.harness.turnItems(turn),
+          }),
+          "active streaming keeps the run in Working before the settle window expires",
+        );
+        // Trailing chunk arrives 500ms after the prompt's usage_update (prompt never resolves).
+        const beforeWaiting = agy.harness.events().length;
+        yield* TestClock.adjust("500 millis");
+        yield* agy.send(u.msg(" Waiting for next tick."));
+        yield* TestClock.adjust("2 seconds");
+        yield* awaitScheduleStatus(beforeWaiting, "waiting");
+        assert.equal(
+          deriveRunWaitKind({
+            activeRun: { id: turn.runId, status: "running" },
+            turnItems: agy.harness.turnItems(turn),
+          }),
+          "timer",
+          "unresolved scheduled prompt enters Waiting once the closing reply settles",
+        );
+        // Cron wakes up: usage_update followed ~15ms later by a tool call cancels idle settle
+        // and keeps the run in Working even across a 60s thinking pause after the tool completes.
+        const beforeCronWake = agy.harness.events().length;
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("15 millis");
+        yield* agy.send({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_check",
+          kind: "execute",
+          title: "Ran command",
+          status: "in_progress",
+          rawInput: { CommandLine: "nvidia-smi" },
+        });
+        yield* awaitScheduleStatus(beforeCronWake, "running");
+        yield* agy.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_check",
+          status: "completed",
+        });
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            event.turnItem.nativeItemRef?.nativeId === "call_check" &&
+            event.turnItem.status === "completed",
+          "call_check completed",
+        );
+        yield* TestClock.adjust("60 seconds");
+        assert.isNull(
+          deriveRunWaitKind({
+            activeRun: { id: turn.runId, status: "running" },
+            turnItems: agy.harness.turnItems(turn),
+          }),
+          "LLM thinking silence after a tool call stays in Working",
+        );
+        // Agent posts its cron summary (usage_update + trailing chunk) and returns to Waiting.
+        const beforeSummaryWait = agy.harness.events().length;
+        yield* agy.send(u.msg("Check complete."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("500 millis");
+        yield* agy.send(u.msg(" Next check in 20m."));
+        yield* TestClock.adjust("2 seconds");
+        yield* awaitScheduleStatus(beforeSummaryWait, "waiting");
+        assert.equal(
+          deriveRunWaitKind({
+            activeRun: { id: turn.runId, status: "running" },
+            turnItems: agy.harness.turnItems(turn),
+          }),
+          "timer",
+        );
+        // A trailing chunk arriving even after the 2s window expired flips back to Working
+        // briefly, then settles back into Waiting without needing a second usage_update.
+        const beforeLateChunk = agy.harness.events().length;
+        yield* agy.send(u.msg("Late footnote."));
+        yield* awaitScheduleStatus(beforeLateChunk, "running");
+        assert.isNull(
+          deriveRunWaitKind({
+            activeRun: { id: turn.runId, status: "running" },
+            turnItems: agy.harness.turnItems(turn),
+          }),
+        );
+        const beforeLateSettle = agy.harness.events().length;
+        yield* TestClock.adjust("2 seconds");
+        yield* awaitScheduleStatus(beforeLateSettle, "waiting");
+        assert.equal(
+          deriveRunWaitKind({
+            activeRun: { id: turn.runId, status: "running" },
+            turnItems: agy.harness.turnItems(turn),
+          }),
+          "timer",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("keeps a run working while a schedule and detached subagent coexist", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile("t3-antigravity-kids-");
+      yield* profile.seedSubagent("child-1");
+      const agy = yield* openRunningCommand(
+        {},
+        {
+          profileDirectory: profile.dir,
+          initialToolCalls: [
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_schedule",
+              kind: "other",
+              title: "Run schedule",
+              status: "in_progress",
+              rawInput: { DurationSeconds: 3600, Prompt: "Check in later" },
+            },
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: "call_research",
+              kind: "other",
+              title: "Run invoke_subagent",
+              status: "completed",
+              rawInput: { TypeName: "research", Role: "Researcher", Prompt: "Read it" },
+            },
+          ],
+        },
+      );
+      const turn = yield* agy.thread.startTurn("chart");
+      yield* agy.awaitPromptSettled();
+      yield* agy.harness.awaitEventOf(
+        "turn_item.updated",
+        (event) =>
+          event.turnItem.nativeItemRef?.nativeId === "call_schedule" &&
+          event.turnItem.status === "waiting",
+        "call_schedule waiting",
+      );
+      assert.isNull(
+        deriveRunWaitKind({
+          activeRun: { id: turn.runId, status: "running" },
+          turnItems: agy.harness.turnItems(turn),
+        }),
+        "active detached subagent keeps the run in Working even once the root timer is waiting",
+      );
+      // Once the subagent reports and usage_update idles it, the run enters timer Waiting.
+      yield* profile.writeJson(SESSION_ID, "messages", "report.json", { sender: "child-1" });
+      yield* agy.send(AGY_USAGE);
+      yield* agy.harness.awaitEventOf(
+        "turn_item.updated",
+        (event) => event.turnItem.type === "subagent" && event.turnItem.status === "idle",
+        "subagent idle",
+      );
+      assert.equal(
+        deriveRunWaitKind({
+          activeRun: { id: turn.runId, status: "running" },
+          turnItems: agy.harness.turnItems(turn),
+        }),
+        "timer",
+      );
     }).pipe(Effect.provide(layerSession)),
   );
 
