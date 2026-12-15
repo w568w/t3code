@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
+import type { AcpObservedCompaction } from "@t3tools/provider-acp/server/adapter";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -11,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
-import { antigravityPlannerStepReply } from "./AntigravityChildWork.ts";
+import { antigravityPlannerStepReply, protoFields } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_USER_INPUT in the native trajectory.
@@ -20,12 +21,19 @@ const USER_INPUT_STEP_TYPE = 14;
 const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+// CORTEX_STEP_TYPE_CHECKPOINT: automatic or manual context compaction summary.
+const CHECKPOINT_STEP_TYPE = 23;
 // CORTEX_STEP_STATUS_DONE.
 const DONE_STEP_STATUS = 3;
+// CORTEX_STEP_STATUS_CLEARED: checkpoint superseded by a later checkpoint.
+const CLEARED_STEP_STATUS = 5;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // Match AntigravityChildWork's per-step cap when inspecting a planner response for tool calls.
 const MAX_PLANNER_PAYLOAD_BYTES = 1024 * 1024;
+const MAX_CHECKPOINT_PAYLOAD_BYTES = 2 * 1024 * 1024;
+const MAX_CHECKPOINT_METADATA_BYTES = 64 * 1024;
+const MAX_CHECKPOINT_SUMMARY_CHARS = 16_000;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
 // Status is a gRPC code, or an HTTP status line such as "502 Bad Gateway". A message
 // stops at the next error, so each start scans its own span and the match stays linear.
@@ -554,4 +562,173 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     startIndex,
   });
   return check;
+});
+
+const checkpointTextDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+
+// Step metadata field 9 (`ModelUsageStats`): varint f2 (input) + varint f5 (cache read).
+function stepInputTokens(metadata: unknown): number | undefined {
+  if (!(metadata instanceof Uint8Array) || metadata.length === 0) return undefined;
+  try {
+    const usage = protoFields(metadata).find(([field]) => field === 9)?.[1];
+    if (usage === undefined) return undefined;
+    let offset = 0;
+    const varint = () => {
+      let value = 0;
+      for (let shift = 0; shift < 64; shift += 7) {
+        const byte = usage[offset++];
+        if (byte === undefined) throw new Error("Truncated varint");
+        value += (byte & 0x7f) * 2 ** shift;
+        if (byte < 0x80) return value;
+      }
+      throw new Error("Overlong varint");
+    };
+    let uncached = 0;
+    let cached = 0;
+    while (offset < usage.length) {
+      const key = varint();
+      const wire = key % 8;
+      const field = Math.floor(key / 8);
+      if (wire === 0) {
+        const value = varint();
+        if (field === 2) uncached = value;
+        else if (field === 5) cached = value;
+      } else if (wire === 1) offset += 8;
+      else if (wire === 5) offset += 4;
+      else if (wire === 2) {
+        const length = varint();
+        offset += length;
+      } else return undefined;
+    }
+    const total = uncached + cached;
+    return offset === usage.length && Number.isSafeInteger(total) && total > 0 ? total : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Step payload field 30 (`CortexStepCheckpoint`) -> field 5 (UTF-8 summary).
+function checkpointSummary(payload: unknown): string | undefined {
+  if (!(payload instanceof Uint8Array) || payload.length === 0) return undefined;
+  try {
+    const checkpoint = protoFields(payload).find(([field]) => field === 30)?.[1];
+    const summaryBytes = checkpoint && protoFields(checkpoint).find(([field]) => field === 5)?.[1];
+    if (summaryBytes === undefined) return undefined;
+    const cleaned = checkpointTextDecoder
+      .decode(summaryBytes)
+      .trim()
+      .replace(/^<summary>\s*|\s*<\/summary>$/gi, "")
+      .trim();
+    if (cleaned.length === 0) return undefined;
+    return cleaned.length > MAX_CHECKPOINT_SUMMARY_CHARS
+      ? `${cleaned.slice(0, MAX_CHECKPOINT_SUMMARY_CHARS - 1)}…`
+      : cleaned;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Antigravity records context compactions as `CORTEX_STEP_TYPE_CHECKPOINT` (`step_type = 23`) rows
+ * in its SQLite trajectory without emitting ACP compaction updates. Omit `afterCursor` to read the
+ * baseline cursor without returning historical checkpoints.
+ */
+export const readAntigravitySessionCompactions = Effect.fn(
+  "AntigravityTurnOutcome.readSessionCompactions",
+)(function* (profileDirectory: string, sessionId: string, afterCursor?: number) {
+  if (!NATIVE_SESSION_ID.test(sessionId)) return undefined;
+  const empty = {
+    cursor: afterCursor ?? -1,
+    compactions: [] as ReadonlyArray<AcpObservedCompaction>,
+  };
+  const segments = [...conversationSegments, `${sessionId}.db`];
+  const dbPath = yield* Effect.tryPromise({
+    try: async (): Promise<string | null | undefined> => {
+      const root = await antigravityProfileRoot(profileDirectory);
+      if (root === undefined) return undefined;
+      const database = await antigravityManagedPath(root, segments, "file");
+      if (database !== undefined) return database.path;
+      let current = root;
+      for (const [index, segment] of segments.entries()) {
+        current = NodePath.join(current, segment);
+        const info = await NodeFSP.lstat(current).catch(() => undefined);
+        if (info === undefined) return null;
+        const expectFile = index === segments.length - 1;
+        if (info.isSymbolicLink() || (expectFile ? !info.isFile() : !info.isDirectory())) {
+          return undefined;
+        }
+      }
+      return undefined;
+    },
+    catch: sessionLogError,
+  }).pipe(Effect.orElseSucceed(() => undefined));
+  if (dbPath === undefined) return undefined;
+  if (dbPath === null) return empty;
+  return yield* readSteps(dbPath, (database) => {
+    const columns = new Set(
+      database
+        .prepare("SELECT name FROM pragma_table_info('steps')")
+        .all()
+        .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+    );
+    const hasMetadata = columns.has("metadata");
+    const formatClause = columns.has("step_format") ? " AND step_format = 0" : "";
+    const filter = `${columns.has("status") ? ` AND status IN (${DONE_STEP_STATUS}, ${CLEARED_STEP_STATUS})` : ""}${formatClause}`;
+    if (afterCursor === undefined) {
+      const row = database
+        .prepare(`SELECT max(idx) AS idx FROM steps WHERE step_type = ?${filter}`)
+        .get(CHECKPOINT_STEP_TYPE);
+      return {
+        cursor: typeof row?.idx === "number" ? row.idx : -1,
+        compactions: empty.compactions,
+      };
+    }
+    const rows = database
+      .prepare(
+        `SELECT idx,
+           ${hasMetadata ? "CASE WHEN length(metadata) <= ? THEN metadata END" : "NULL"} AS metadata,
+           CASE WHEN length(step_payload) <= ? THEN step_payload END AS payload
+         FROM steps WHERE step_type = ? AND idx > ?${filter} ORDER BY idx ASC LIMIT 16`,
+      )
+      .all(
+        ...(hasMetadata ? [MAX_CHECKPOINT_METADATA_BYTES] : []),
+        MAX_CHECKPOINT_PAYLOAD_BYTES,
+        CHECKPOINT_STEP_TYPE,
+        afterCursor,
+      );
+    const nextPlanner = hasMetadata
+      ? database.prepare(
+          `SELECT idx, CASE WHEN length(metadata) <= ? THEN metadata END AS metadata
+           FROM steps WHERE step_type = ? AND idx > ?${formatClause} ORDER BY idx ASC LIMIT 1`,
+        )
+      : undefined;
+    const compactions = rows.flatMap((row, index): ReadonlyArray<AcpObservedCompaction> => {
+      if (typeof row.idx !== "number") return [];
+      const nextIdx = rows[index + 1]?.idx;
+      const planner = nextPlanner?.get(
+        MAX_CHECKPOINT_METADATA_BYTES,
+        PLANNER_RESPONSE_STEP_TYPE,
+        row.idx,
+      );
+      const beforeTokenCount = stepInputTokens(row.metadata);
+      const afterTokenCount =
+        typeof planner?.idx === "number" && (typeof nextIdx !== "number" || planner.idx < nextIdx)
+          ? stepInputTokens(planner.metadata)
+          : undefined;
+      const summary = checkpointSummary(row.payload);
+      return [
+        {
+          compactionId: `checkpoint-${row.idx}`,
+          cursor: row.idx,
+          ...(summary === undefined ? {} : { summary }),
+          ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
+          ...(afterTokenCount === undefined ? {} : { afterTokenCount }),
+        },
+      ];
+    });
+    return { cursor: compactions.at(-1)?.cursor ?? afterCursor, compactions };
+  }).pipe(
+    Effect.map((result) => result ?? empty),
+    Effect.orElseSucceed(() => undefined),
+  );
 });
