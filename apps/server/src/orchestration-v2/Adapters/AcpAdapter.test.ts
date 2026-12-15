@@ -814,6 +814,56 @@ describe("AcpAdapter", () => {
   );
 
   it.effect(
+    "reports replied: false to watchPromptOutcome when only whitespace follows the last tool call",
+    () =>
+      Effect.gen(function* () {
+        const observedReplied: Array<boolean | undefined> = [];
+        let prompts = 0;
+        const acp = yield* openAcpHarness({
+          flavor: {
+            steersWithPrompt: () => true,
+            watchPromptOutcome: () =>
+              Effect.succeed((_result, options) => {
+                observedReplied.push(options?.replied);
+                return Effect.succeed(
+                  options?.replied === false
+                    ? {
+                        failure: {
+                          class: "provider_error" as const,
+                          message: "Empty reply.",
+                          code: "EMPTY_RESPONSE",
+                          retryable: true,
+                        },
+                        threadDisposition: "reusable" as const,
+                        resumeWith: "Answer now.",
+                      }
+                    : undefined,
+                );
+              }),
+          },
+          runtime: {
+            onPrompt: (_payload, _options, ctrl) =>
+              Effect.gen(function* () {
+                if (++prompts === 1) {
+                  yield* emit(
+                    ctrl,
+                    u.msg("Checking #681..."),
+                    u.tcu("tool-1", { title: "Read diff", kind: "read", status: "completed" }),
+                    u.msg("\n"),
+                  );
+                } else {
+                  yield* emit(ctrl, u.msg("Full review of #681."));
+                }
+                return END_TURN;
+              }),
+          },
+        });
+        assert.equal((yield* acp.thread.turn("Review #681")).terminal.status, "completed");
+        assert.deepEqual(observedReplied, [false, true]);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
     "fails the turn on an ACP v2 idle error with details, settles its open tool, and accepts the next prompt",
     () =>
       Effect.gen(function* () {
