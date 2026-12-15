@@ -8,10 +8,14 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  readAntigravitySessionCompactions,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
+const CHECKPOINT = 23;
 const TOOL = 8;
 const ERROR_MESSAGE = 17;
 
@@ -767,6 +771,95 @@ describe("watchAntigravityPromptOutcome", () => {
         yield* runCheck([[USER_INPUT, 3, 0, Buffer.from("/help")]], false),
         "non-planner turns such as slash commands do not trigger empty-reply recovery",
       );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reads SQLite checkpoint compactions with token counts, summaries, and cursoring", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const sessionId = "d8a4e2f1-5c39-48b2-9a17-2f9e8d7c6b54";
+      const read = (cursor?: number) =>
+        readAntigravitySessionCompactions(profileDirectory, sessionId, cursor);
+      const varint = (value: number) => {
+        const out: Array<number> = [];
+        for (let n = value; ;) {
+          out.push((n & 0x7f) | (n >= 128 ? 0x80 : 0));
+          n = Math.floor(n / 128);
+          if (n === 0) return Buffer.from(out);
+        }
+      };
+      const pb = (f: number, b: Uint8Array) =>
+        Buffer.concat([varint(f * 8 + 2), varint(b.length), b]);
+
+      assert.deepEqual(yield* read(), { cursor: -1, compactions: [] });
+
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const dbPath = path.join(conversations, `${sessionId}.db`);
+      const insert = (
+        rows: ReadonlyArray<readonly [number, number, number, number, number?, string?]>,
+      ) => {
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, metadata BLOB, step_payload BLOB)",
+          );
+          const stmt = db.prepare("INSERT INTO steps VALUES (?, ?, ?, 0, ?, ?)");
+          for (const [idx, type, status, uncached, cached, summary] of rows) {
+            const meta = pb(
+              9,
+              Buffer.concat([
+                varint(16),
+                varint(uncached),
+                ...(cached ? [varint(40), varint(cached)] : []),
+                pb(7, Buffer.from("req-id")),
+              ]),
+            );
+            const payload = summary ? pb(30, pb(5, Buffer.from(summary))) : Buffer.alloc(0);
+            stmt.run(idx, type, status, meta, payload);
+          }
+        } finally {
+          db.close();
+        }
+      };
+
+      // Pre-existing cleared checkpoint (10) + in-progress checkpoint (12) before baseline.
+      insert([
+        [10, CHECKPOINT, 5, 2_000, 400_000],
+        [11, PLANNER_RESPONSE, 3, 25_000],
+        [12, CHECKPOINT, 2, 3_000, 500_000],
+      ]);
+      const baseline = yield* read();
+      assert.deepEqual(baseline, { cursor: 10, compactions: [] });
+
+      insert([
+        [20, CHECKPOINT, 3, 4_250, 511_602, "<summary>\nPrior summary.\n</summary>"],
+        [21, PLANNER_RESPONSE, 3, 38_843],
+        [25, CHECKPOINT, 5, 1_500, 518_500],
+      ]);
+      const first = yield* read(baseline!.cursor);
+      assert.deepEqual(first, {
+        cursor: 25,
+        compactions: [
+          {
+            compactionId: "checkpoint-20",
+            cursor: 20,
+            summary: "Prior summary.",
+            beforeTokenCount: 515_852,
+            afterTokenCount: 38_843,
+          },
+          { compactionId: "checkpoint-25", cursor: 25, beforeTokenCount: 520_000 },
+        ],
+      });
+      assert.deepEqual(yield* read(first!.cursor), { cursor: 25, compactions: [] });
+
+      const foreignDb = path.join(profileDirectory, "foreign.db");
+      yield* fs.copyFile(dbPath, foreignDb);
+      const linked = "e9b5f3a2-6d40-49c3-8b28-3a0f9e8d7c65";
+      yield* fs.symlink(foreignDb, path.join(conversations, `${linked}.db`));
+      assert.isUndefined(yield* readAntigravitySessionCompactions(profileDirectory, linked));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
