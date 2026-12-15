@@ -4087,3 +4087,110 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
       }).pipe(Effect.provide(layerSession)),
   );
 });
+
+describe("AntigravityAdapter SQLite checkpoint compaction", () => {
+  it.effect(
+    "emits SQLite checkpoint compactions once with tokens/summary and reinjects T3 instructions",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-compact-");
+        const varint = (value: number) => {
+          const out: Array<number> = [];
+          for (let n = value; ;) {
+            out.push((n & 0x7f) | (n >= 128 ? 0x80 : 0));
+            n = Math.floor(n / 128);
+            if (n === 0) return Buffer.from(out);
+          }
+        };
+        const pb = (f: number, b: Uint8Array) =>
+          Buffer.concat([varint(f * 8 + 2), varint(b.length), b]);
+        const addStep = (idx: number, type: number, tokens: number, summary?: string) =>
+          Effect.sync(() => {
+            const db = new NodeSqlite.DatabaseSync(profile.dbPath);
+            try {
+              db.exec(
+                "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, metadata BLOB, step_payload BLOB)",
+              );
+              db.prepare("INSERT INTO steps VALUES (?, ?, 3, 0, ?, ?)").run(
+                idx,
+                type,
+                pb(9, Buffer.concat([varint(16), varint(tokens)])),
+                summary ? pb(30, pb(5, Buffer.from(summary))) : Buffer.alloc(0),
+              );
+            } finally {
+              db.close();
+            }
+          });
+
+        // Historical checkpoint before turn 1 must not be emitted.
+        yield* addStep(1, 23, 482_000, "<summary>Old</summary>");
+
+        let turnIndex = 0;
+        const usage = (used: number) =>
+          ({ sessionUpdate: "usage_update", used, size: 1_048_576 }) as const;
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          runtime: {
+            onStart: Effect.fn("sqliteCompact.onStart")(function* (ctrl) {
+              yield* ctrl.emitAvailableCommands([{ name: "compact", description: "Compact" }]);
+              return agyStartResult();
+            }),
+            onPrompt: Effect.fn("sqliteCompact.onPrompt")(function* (_p, _o, ctrl) {
+              turnIndex += 1;
+              if (turnIndex === 1) {
+                yield* ctrl.emitSessionUpdate(usage(515_852));
+                yield* addStep(10, 23, 515_852, "<summary>Turn 1</summary>");
+                yield* addStep(11, 15, 38_843);
+                yield* ctrl.emitSessionUpdate(usage(38_843));
+                yield* ctrl.emitSessionUpdate(usage(41_000));
+              } else if (turnIndex === 2) {
+                // Checkpoint seen before post-compaction planner step waits for the lower usage_update.
+                yield* addStep(20, 23, 515_000, "<summary>Turn 2</summary>");
+                yield* ctrl.emitSessionUpdate(usage(515_000));
+                yield* ctrl.emitSessionUpdate(usage(42_000));
+              } else if (turnIndex === 3) {
+                yield* addStep(30, 23, 123_000, "<summary>Manual</summary>");
+              }
+              yield* ctrl.emitSessionUpdate(u.msg(`Reply ${turnIndex}`));
+              return END_TURN;
+            }),
+          },
+        });
+
+        const compactionsOf = (runId: RunId) =>
+          agy.harness
+            .eventsOf("turn_item.updated")
+            .flatMap((e) =>
+              e.turnItem.runId === runId && e.turnItem.type === "compaction"
+                ? [[e.turnItem.summary, e.turnItem.beforeTokenCount, e.turnItem.afterTokenCount]]
+                : [],
+            );
+        const lastPrompt = () =>
+          agy
+            .controller()
+            .prompts()
+            .at(-1)!
+            .prompt.flatMap((b) => (b.type === "text" ? [b.text] : []))
+            .join("\n");
+        const lastUsage = () =>
+          agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread.contextUsage;
+
+        const turn1 = yield* agy.thread.turn("First");
+        assert.deepEqual(compactionsOf(turn1.turn.runId), [["Turn 1", 515_852, 38_843]]);
+        assert.equal(lastUsage()?.usedTokens, 41_000);
+
+        const turn2 = yield* agy.thread.turn("Second");
+        assert.include(lastPrompt(), "<t3_code_instructions>");
+        assert.deepEqual(compactionsOf(turn2.turn.runId), [["Turn 2", 515_000, 42_000]]);
+
+        const turn3 = yield* agy.thread.turn("/compact");
+        assert.deepEqual(compactionsOf(turn3.turn.runId), [["Manual", 123_000, undefined]]);
+        assert.isNull(lastUsage());
+
+        yield* agy.thread.turn("Fourth");
+        assert.include(lastPrompt(), "<t3_code_instructions>");
+        yield* agy.thread.turn("Fifth");
+        assert.notInclude(lastPrompt(), "<t3_code_instructions>");
+      }).pipe(Effect.provide(layerSession)),
+  );
+});
