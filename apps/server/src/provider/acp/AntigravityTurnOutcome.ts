@@ -366,7 +366,7 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
-  options?: { readonly retired?: boolean },
+  options?: { readonly retired?: boolean; readonly replied?: boolean },
 ) => Effect.Effect<ReturnType<typeof turnFailure> | "completed">;
 
 interface PromptBaseline {
@@ -443,7 +443,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       : startIndex;
   const check: PromptOutcomeCheck = Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
-    options?: { readonly retired?: boolean },
+    options?: { readonly retired?: boolean; readonly replied?: boolean },
   ) {
     // The same file as before the prompt, or one this prompt created, still unlinked.
     const after = yield* Effect.tryPromise({
@@ -469,6 +469,24 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     const retired = options?.retired === true;
     const now = retired ? undefined : yield* DateTime.now;
     const failure = turnFailure(result.stopReason, step, now);
+    if (
+      !retired &&
+      failure === undefined &&
+      options?.replied === false &&
+      step?.plannerFinal === true &&
+      result.stopReason === "end_turn"
+    ) {
+      return {
+        failure: makeProviderFailure({
+          class: "provider_error",
+          message: "Antigravity returned an empty reply.",
+          code: "EMPTY_RESPONSE",
+          retryable: true,
+        }),
+        threadDisposition: "reusable" as const,
+        resumeWith: "Your previous reply ended without any visible text.",
+      };
+    }
     // The reply finished but session/prompt never answered.
     const finished = retired && failure === undefined && step?.plannerFinal === true;
     return finished ? ("completed" as const) : failure;

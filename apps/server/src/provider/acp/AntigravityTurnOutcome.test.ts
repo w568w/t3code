@@ -644,4 +644,64 @@ describe("watchAntigravityPromptOutcome", () => {
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("resumes a final DONE planner response only when no visible reply was delivered", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const sessionId = "c9d5b1e3-4e28-43c1-8b25-1f8e7d6c5b43";
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const finalPlannerPayload = Buffer.from([0xa2, 0x01, 0x03, 0x0a, 0x01, 0x0a]);
+      let nextIndex = 0;
+      const runCheck = (
+        steps: ReadonlyArray<readonly [number, number, number, Uint8Array]>,
+        replied: boolean,
+      ) =>
+        Effect.gen(function* () {
+          const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?)");
+            for (const [type, status, format, payload] of steps) {
+              insert.run(nextIndex++, type, status, format, payload);
+            }
+          } finally {
+            database.close();
+          }
+          return yield* check({ stopReason: "end_turn" }, { replied });
+        });
+
+      const emptyOutcome = yield* runCheck(
+        [
+          [USER_INPUT, 3, 0, Buffer.from("Review #681")],
+          [PLANNER_RESPONSE, 3, 0, finalPlannerPayload],
+        ],
+        false,
+      );
+      assert.isObject(emptyOutcome);
+      if (emptyOutcome !== undefined && emptyOutcome !== "completed") {
+        assert.equal(emptyOutcome.failure.code, "EMPTY_RESPONSE");
+        assert.equal(emptyOutcome.threadDisposition, "reusable");
+        assert.isString(emptyOutcome.resumeWith);
+      }
+      assert.isUndefined(
+        yield* runCheck(
+          [
+            [USER_INPUT, 3, 0, Buffer.from("Review #681")],
+            [PLANNER_RESPONSE, 3, 0, finalPlannerPayload],
+          ],
+          true,
+        ),
+      );
+      assert.isUndefined(
+        yield* runCheck([[USER_INPUT, 3, 0, Buffer.from("/help")]], false),
+        "non-planner turns such as slash commands do not trigger empty-reply recovery",
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
