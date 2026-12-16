@@ -602,6 +602,38 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.isUndefined(options.extraArgs?.["dangerously-skip-permissions"]);
   });
 
+  it("appends agentInstructions to Claude systemPrompt.append and keys query reuse on it", () => {
+    const base = {
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-agent-instructions",
+      resume: false,
+      cwd: "/workspace",
+      permissionMode: "default" as const,
+    };
+    const appendOf = (options: ReturnType<typeof ClaudeAdapter.makeClaudeQueryOptions>) =>
+      (options.systemPrompt as { readonly append?: string } | undefined)?.append ?? "";
+    assert.notInclude(appendOf(ClaudeAdapter.makeClaudeQueryOptions(base)), "<agent_instructions>");
+    assert.include(
+      appendOf(
+        ClaudeAdapter.makeClaudeQueryOptions({
+          ...base,
+          agentInstructions: "Always answer concisely.",
+        }),
+      ),
+      "<agent_instructions>\nAlways answer concisely.\n</agent_instructions>",
+    );
+    const queryPolicy = { permissionMode: "default" as const, installPermissionCallback: false };
+    assert.notEqual(
+      ClaudeAdapter.claudeEffectiveQueryPolicyKey(queryPolicy, {}, undefined, undefined),
+      ClaudeAdapter.claudeEffectiveQueryPolicyKey(
+        queryPolicy,
+        {},
+        undefined,
+        "Always answer concisely.",
+      ),
+    );
+  });
+
   it("passes workspace folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapter.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,

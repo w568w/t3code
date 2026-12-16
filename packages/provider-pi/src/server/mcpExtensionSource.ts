@@ -16,6 +16,7 @@ export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
+export const T3_PI_AGENT_INSTRUCTIONS_ENV = "T3_PI_AGENT_INSTRUCTIONS";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 export const PI_T3_PREPARED_COMPACTION_COMMAND = "t3-prepared-compaction";
 // Pi reports no compaction settings over RPC, so the extension reports its model's compaction
@@ -111,6 +112,7 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
+const AGENT_INSTRUCTIONS_ENV = ${JSON.stringify(T3_PI_AGENT_INSTRUCTIONS_ENV)};
 const BROWSER_TOOLS_ENV = ${JSON.stringify(T3_MCP_BROWSER_TOOLS_ENV)};
 const BROWSER_INSTRUCTIONS = ${JSON.stringify(T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim())};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
@@ -691,6 +693,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
   });
 
+  const agentInstructionsRaw = env(AGENT_INSTRUCTIONS_ENV)?.trim();
+  const agentInstructionsBlock = agentInstructionsRaw ? "<agent_instructions>\\n" + agentInstructionsRaw + "\\n</agent_instructions>" : "";
+
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);
   if (endpoint === undefined || token === undefined) {
@@ -700,6 +705,16 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         "warning",
       );
     });
+    if (agentInstructionsBlock) {
+      pi.on("before_agent_start", (event) => {
+        const sections = event.systemPromptOptions?.sections;
+        if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
+          sections.t3_code_agent_instructions = agentInstructionsBlock;
+          return undefined;
+        }
+        return { systemPrompt: event.systemPrompt + "\\n\\n" + agentInstructionsBlock };
+      });
+    }
     return;
   }
 
@@ -873,7 +888,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
     const orchestration = pi.getActiveTools().includes("subagent") ? ORCHESTRATION_INSTRUCTIONS : DELEGATE_ONLY_INSTRUCTIONS;
-    const instructions = orchestration + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS + (env(BROWSER_TOOLS_ENV) === "1" ? "\\n\\n" + BROWSER_INSTRUCTIONS : "");
+    const instructions = orchestration + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS + (env(BROWSER_TOOLS_ENV) === "1" ? "\\n\\n" + BROWSER_INSTRUCTIONS : "") + (agentInstructionsBlock ? "\\n\\n" + agentInstructionsBlock : "");
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.

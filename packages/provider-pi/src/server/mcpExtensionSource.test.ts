@@ -1056,4 +1056,29 @@ describe("Pi skill references", () => {
       assert.isUndefined(await hook({ text }, { ui: { notify: assert.fail } }));
     }
   });
+
+  it("injects agent instructions in before_agent_start with and without T3 MCP", async () => {
+    const expected = "<agent_instructions>\nReply in Chinese.\n</agent_instructions>";
+    const ctx = { ui: { notify: () => {} } };
+
+    const withMcp = await loadMcpBridge({ agentInstructions: "Reply in Chinese." });
+    const withMcpResult = await withMcp.handlers.get("before_agent_start")!(
+      { systemPrompt: "base" },
+      ctx,
+    );
+    assert.include(withMcpResult?.systemPrompt ?? "", expected);
+
+    const withoutMcp = await loadMcpBridge({
+      withoutMcp: true,
+      agentInstructions: "Reply in Chinese.",
+    });
+    const sections: Record<string, string> = {};
+    assert.isUndefined(
+      await withoutMcp.handlers.get("before_agent_start")!(
+        { systemPrompt: "base", systemPromptOptions: { sections } },
+        ctx,
+      ),
+    );
+    assert.equal(sections.t3_code_agent_instructions, expected);
+  });
 });
