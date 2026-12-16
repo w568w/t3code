@@ -155,8 +155,8 @@ const layerWithPolicy = (
   options?: {
     readonly workspaceFolders?: Layer.Layer<WorkspaceFolders.WorkspaceFolders>;
     readonly agentEnvironment?: Layer.Layer<AgentSourceControlEnvironment.AgentSourceControlEnvironment>;
-    readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
     readonly trackedFolders?: ReadonlyArray<{ readonly name: string; readonly path: string }>;
+    readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   },
 ) =>
   RuntimePolicy.layerFromProjectStore.pipe(
@@ -361,3 +361,28 @@ it.layer(
     }),
   );
 });
+
+it.effect("populates agentInstructions from defaults and respects project overrides", () =>
+  Effect.gen(function* () {
+    const thread = makeThread({ now: yield* DateTime.now, worktreePath: "/work" });
+    const resolve = (settings: Parameters<typeof ServerSettings.layerTest>[0]) =>
+      Effect.flatMap(RuntimePolicy.RuntimePolicyV2, (policy) =>
+        policy.resolve({ thread, modelSelection, includeWorkspace: false }),
+      ).pipe(Effect.provide(layerWithPolicy(undefined, { settings })));
+
+    assert.isUndefined((yield* resolve({ agentInstructions: "  " })).agentInstructions);
+    assert.equal(
+      (yield* resolve({ agentInstructions: "Reply in Chinese." })).agentInstructions,
+      "Reply in Chinese.",
+    );
+    assert.equal(
+      (yield* resolve({
+        agentInstructions: "Reply in Chinese.",
+        projectSettingsOverrides: {
+          [projectId]: { agentInstructions: "Reply in English for this repo." },
+        },
+      })).agentInstructions,
+      "Reply in English for this repo.",
+    );
+  }),
+);

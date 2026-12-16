@@ -663,6 +663,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
   });
 
+  const agentInstructionsRaw = env(piMcpConfig.AGENT_INSTRUCTIONS_ENV)?.trim();
+  const agentInstructionsBlock = agentInstructionsRaw
+    ? `<agent_instructions>\n${agentInstructionsRaw}\n</agent_instructions>`
+    : "";
+
   const endpoint = env(piMcpConfig.URL_ENV);
   const token = env(piMcpConfig.TOKEN_ENV);
   if (endpoint === undefined || token === undefined) {
@@ -672,6 +677,20 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         "warning",
       );
     });
+    if (agentInstructionsBlock) {
+      pi.on("before_agent_start", (event) => {
+        const sections = event.systemPromptOptions?.sections;
+        if (
+          sections &&
+          typeof sections === "object" &&
+          event.systemPromptOptions?.forceSystemPrompt === undefined
+        ) {
+          sections.t3_code_agent_instructions = agentInstructionsBlock;
+          return undefined;
+        }
+        return { systemPrompt: event.systemPrompt + "\n\n" + agentInstructionsBlock };
+      });
+    }
     return;
   }
 
@@ -870,7 +889,10 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       orchestration +
       "\n\n" +
       piMcpConfig.PULL_REQUEST_LINKING_INSTRUCTIONS +
-      (env(piMcpConfig.BROWSER_TOOLS_ENV) === "1" ? "\n\n" + piMcpConfig.BROWSER_INSTRUCTIONS : "");
+      (env(piMcpConfig.BROWSER_TOOLS_ENV) === "1"
+        ? "\n\n" + piMcpConfig.BROWSER_INSTRUCTIONS
+        : "") +
+      (agentInstructionsBlock ? "\n\n" + agentInstructionsBlock : "");
     const sections = event.systemPromptOptions?.sections;
     if (
       sections &&

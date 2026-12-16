@@ -86,4 +86,29 @@ describe("buildRuntimeInstructions", () => {
     assert.include(block, `\n- Not listed: ${128 - shown} more\n</workspace_folders>`);
     assert.isBelow(new TextEncoder().encode(block).length, 4000);
   });
+
+  it("appends agent instructions only when non-empty", () => {
+    const without = buildRuntimeInstructions({
+      harness: "Antigravity",
+      runtimePolicy: { cwd: "/work/app" },
+    });
+    assert.equal(
+      buildRuntimeInstructions({
+        harness: "Antigravity",
+        runtimePolicy: { cwd: "/work/app", agentInstructions: "   \n  " },
+      }),
+      without,
+    );
+    assert.isTrue(
+      buildRuntimeInstructions({
+        harness: "Antigravity",
+        runtimePolicy: {
+          cwd: "/work/app",
+          agentInstructions: "  Always reply in Chinese.\nPrefer small diffs.  ",
+        },
+      }).endsWith(
+        "\n\n<agent_instructions>\nAlways reply in Chinese.\nPrefer small diffs.\n</agent_instructions>",
+      ),
+    );
+  });
 });
