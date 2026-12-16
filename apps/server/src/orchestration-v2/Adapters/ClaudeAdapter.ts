@@ -3053,6 +3053,7 @@ export function makeClaudeQueryOptions(input: {
   readonly cwd: string | null;
   /** The thread's other folders: listed in the system prompt and granted as directories. */
   readonly workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"];
+  readonly agentInstructions?: ProviderAdapter.ProviderAdapterRuntimePolicy["agentInstructions"];
   readonly attachmentsDir?: string;
   readonly settings?: ClaudeSettings;
   readonly promptSuggestions?: boolean;
@@ -3236,7 +3237,11 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({
           harness: "Claude Code",
           agentFeedback,
-          runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
+          runtimePolicy: {
+            cwd: input.cwd,
+            workspace: input.workspace,
+            agentInstructions: input.agentInstructions,
+          },
         }) +
           CLAUDE_BACKGROUND_MOVE_INSTRUCTIONS +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
@@ -4702,12 +4707,14 @@ export function claudeEffectiveQueryPolicyKey(
     /** Identifies the workspace variables: a process keeps the ones it started with. */
     readonly environmentKey?: string;
   },
-  // Folders are fixed when a query starts, so a changed list needs a new one.
+  // Folders and agent instructions are fixed when a query starts, so changes need a new one.
   workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"],
+  agentInstructions?: ProviderAdapter.ProviderAdapterRuntimePolicy["agentInstructions"],
 ): string {
   return JSON.stringify({
     workspace,
     environment: mcpOverrides.environmentKey ?? "[]",
+    agentInstructions,
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
       ...(mcpOverrides.allowedTools === undefined
@@ -16752,6 +16759,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             queryPolicy,
             { ...mcpOverrides, environmentKey },
             turnInput.runtimePolicy.workspace,
+            turnInput.runtimePolicy.agentInstructions,
           );
           const backgroundWorkPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, {
             ...mcpOverrides,
@@ -17043,6 +17051,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(turnInput.runtimePolicy.workspace === undefined
               ? {}
               : { workspace: turnInput.runtimePolicy.workspace }),
+            agentInstructions: turnInput.runtimePolicy.agentInstructions,
             attachmentsDir,
             settings: adapterOptions.settings,
             promptSuggestions,

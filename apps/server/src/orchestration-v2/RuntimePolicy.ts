@@ -4,6 +4,7 @@ import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { isRuntimeModeAbove, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -141,8 +142,8 @@ export const layerFromProjectStore: Layer.Layer<
     const agentEnvironment = yield* AgentSourceControlEnvironment.AgentSourceControlEnvironment;
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
-    // The same ceiling the orchestrator enforces, fixed for the server's life.
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    // The same ceiling the orchestrator enforces, fixed for the server's life.
     const { managedPolicy } = serverSettings;
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
     return RuntimePolicyV2.of({
@@ -178,11 +179,26 @@ export const layerFromProjectStore: Layer.Layer<
               }),
             ),
           ));
+        const agentInstructions = yield* serverSettings.getSettings.pipe(
+          Effect.map((settings) =>
+            resolveProjectSettings(
+              settings,
+              input.thread.projectId,
+            ).settings.agentInstructions.trim(),
+          ),
+          Effect.catch((cause) =>
+            Effect.logWarning(
+              "Could not read agent instructions from server settings.",
+              cause,
+            ).pipe(Effect.as("")),
+          ),
+        );
         const policy = {
           runtimeMode: providerRuntimeMode(input.thread.runtimeMode, supportedRuntimeModes),
           interactionMode: input.thread.interactionMode,
           cwd,
           ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
+          ...(agentInstructions.length === 0 ? {} : { agentInstructions }),
         };
         if (input.includeWorkspace === false)
           return ProviderAdapter.ProviderAdapterRuntimePolicy.make(policy);
