@@ -1221,6 +1221,90 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
     expect(entries.map((entry) => entry.kind)).toEqual(["assistant_message"]);
   });
 
+  it("merges background task results into their tool entries and projects system/task wakes as system_notice", () => {
+    const okTask = `${CHILD}/task-2`;
+    const failTask = `${CHILD}/task-5`;
+    const bgRun = (idx: number, cmd: string, taskId: string) => [
+      {
+        step_index: idx,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify(cmd) } }],
+      },
+      {
+        step_index: idx + 1,
+        type: "GENERIC",
+        status: "RUNNING",
+        content: `Created At: 2026-12-18T00:04:25+08:00\nTool is running as a background task with task id: ${taskId}\nTask Description: ${cmd}`,
+      },
+    ];
+    const sys = (step_index: number, sender: string, body: string) => ({
+      step_index,
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T00:04:41Z sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${body}\n</SYSTEM_MESSAGE>`,
+    });
+    const transcript = [
+      sys(0, ROOT, "Run verification checks."),
+      ...bgRun(1, "pytest -q", okTask),
+      sys(3, okTask, "Background command is still running after 900s: pytest -q"),
+      sys(
+        4,
+        okTask,
+        `Task id "${okTask}" finished with result:\nDuration: 11s\nCommand exited with code 0.\n\nCommand output:\n12 passed`,
+      ),
+      ...bgRun(5, "false", failTask),
+      sys(
+        7,
+        failTask,
+        `Task id "${failTask}" finished with result:\nDuration: 1s\nCommand exited with code 1.\n\nCommand output:\nboom`,
+      ),
+      sys(8, `${CHILD}/task-7`, "[monitor] tick: check worker progress"),
+      sys(9, "system", "[swarm] new board message #203"),
+      sys(10, "system", "[Notice] All your subagents and background tasks have been stopped."),
+      sys(11, ROOT, "Please summarize the failure."),
+      { step_index: 12, type: "PLANNER_RESPONSE", status: "DONE", content: "Summary ready." },
+    ]
+      .map((line) => JSON.stringify(line))
+      .join("\n");
+
+    const entries = transcriptToSubagentEntries(transcript, {
+      prompt: "Run verification checks.",
+      finalize: true,
+    });
+    expect(
+      entries.filter((entry) => entry.kind === "user_message").map((entry) => entry.text),
+    ).toEqual(["Please summarize the failure."]);
+    expect(
+      entries
+        .filter((entry) => entry.kind === "system_notice")
+        .map((notice) => [notice.level, notice.message]),
+    ).toEqual([
+      ["info", "Background command is still running after 900s: pytest -q"],
+      ["info", "[monitor] tick: check worker progress"],
+      ["info", "[swarm] new board message #203"],
+      ["warning", "[Notice] All your subagents and background tasks have been stopped."],
+    ]);
+    const tools = entries.filter((entry) => entry.kind === "tool");
+    expect(tools).toMatchObject([
+      {
+        toolCall: {
+          kind: "execute",
+          status: "completed",
+          data: { rawOutput: expect.stringContaining("12 passed") },
+        },
+      },
+      {
+        toolCall: {
+          kind: "execute",
+          status: "failed",
+          data: { rawOutput: expect.stringContaining("boom") },
+        },
+      },
+    ]);
+    expect(tools.every((tool) => tool.projectedStatus === undefined)).toBe(true);
+  });
+
   it.effect(
     "reads detached agy 1.5 and direct childSessionId transcripts via readAntigravitySubagentTranscript",
     () =>
@@ -1625,33 +1709,36 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       }),
   );
 
+  const makeBrainStore = Effect.fn("makeBrainStore")(function* (prefix: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const profile = yield* fs.makeTempDirectoryScoped({ prefix });
+    const writeFile = (segments: ReadonlyArray<string>, body: string) => {
+      const file = path.join(profile, "antigravity-acp", "brain", ...segments);
+      return fs
+        .makeDirectory(path.dirname(file), { recursive: true })
+        .pipe(Effect.andThen(fs.writeFileString(file, body)));
+    };
+    const writeJson = (segments: ReadonlyArray<string>, value: unknown) =>
+      writeFile(segments, JSON.stringify(value));
+    const writeMembers = (members: Record<string, unknown>) =>
+      writeJson([ROOT, ".system_generated", "swarm", "members.json"], { title: "Swarm", members });
+    const writeTranscript = (convId: string, steps: ReadonlyArray<Record<string, unknown>>) =>
+      writeFile(
+        [convId, ".system_generated", "logs", "transcript.jsonl"],
+        `${steps.map((step) => JSON.stringify(step)).join("\n")}\n`,
+      );
+    return { profile, writeFile, writeJson, writeMembers, writeTranscript };
+  });
+
   it.effect(
     "reports active swarm worker transcript progress and open tools, ignoring parked, killed, and coordinator members",
     () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-swarm-activity-" });
+        const { profile, writeFile, writeMembers, writeTranscript } =
+          yield* makeBrainStore("t3-agy-swarm-activity-");
         const workerOne = "11111111-1111-4000-8000-111111111111";
         const workerTwo = "22222222-2222-4000-8000-222222222222";
-        const brainFile = (segments: ReadonlyArray<string>) =>
-          path.join(profile, "antigravity-acp", "brain", ...segments);
-        const writeFile = (segments: ReadonlyArray<string>, body: string) => {
-          const file = brainFile(segments);
-          return fs
-            .makeDirectory(path.dirname(file), { recursive: true })
-            .pipe(Effect.andThen(fs.writeFileString(file, body)));
-        };
-        const writeMembers = (members: Record<string, unknown>) =>
-          writeFile(
-            [ROOT, ".system_generated", "swarm", "members.json"],
-            JSON.stringify({ title: "Swarm", members }),
-          );
-        const writeTranscript = (convId: string, steps: ReadonlyArray<Record<string, unknown>>) =>
-          writeFile(
-            [convId, ".system_generated", "logs", "transcript.jsonl"],
-            `${steps.map((step) => JSON.stringify(step)).join("\n")}\n`,
-          );
         const agentStartedAt = Date.parse("2026-12-06T05:00:00Z");
         const plannedAt = "2026-12-06T05:10:00Z";
         const activity = (rootSessionId = ROOT) =>
@@ -1955,6 +2042,184 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
           { step_index: 9, type: "RUN_COMMAND", status: "RUNNING", content: "rendering..." },
         ]);
         expect((yield* activity())?.holdsDeadline).toBe(false);
+      }),
+  );
+
+  const bgStepTime = "2026-12-18T00:05:00Z";
+  const bgAgentStartedAt = Date.parse("2026-12-18T00:00:00Z");
+  const bgCommandSteps = (
+    cid: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    desc: string,
+  ) => [
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: bgStepTime,
+      tool_calls: [{ name: toolName, args }],
+    },
+    {
+      step_index: 2,
+      type: "GENERIC",
+      status: "RUNNING",
+      created_at: bgStepTime,
+      content: `Created At: ${bgStepTime}\nTool is running as a background task with task id: ${cid}/task-2\nTask Description: ${desc}`,
+    },
+  ];
+  const bgFinishStep = (cid: string) => ({
+    step_index: 3,
+    type: "SYSTEM_MESSAGE",
+    status: "DONE",
+    created_at: "2026-12-18T00:06:00Z",
+    content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-18T00:06:00Z sender=${cid}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id "${cid}/task-2" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
+  });
+
+  it.effect("keeps a reported non-swarm child at work while a background command is running", () =>
+    Effect.gen(function* () {
+      const { profile, writeJson, writeTranscript } = yield* makeBrainStore("t3-agy-non-swarm-");
+      const query = {
+        profileDirectory: profile,
+        rootSessionId: ROOT,
+        agentStartedAt: bgAgentStartedAt,
+      };
+      yield* writeJson([ROOT, ".system_generated", "subagents", `${CHILD}.json`], {
+        conversationId: CHILD,
+        subagentDescriptor: { typeName: "self", role: "Worker" },
+        state: "SUBAGENT_STATE_ALIVE",
+      });
+      yield* writeJson([CHILD, ".system_generated", "messages", "launch.json"], {
+        sender: ROOT,
+        timestamp: "2026-12-18T00:01:00Z",
+        content: "Run long job",
+        sourceMetadata: {
+          tool: {
+            conversationId: ROOT,
+            toolCall: { id: "call_non_swarm", name: "invoke_subagent" },
+          },
+        },
+      });
+      yield* writeJson([ROOT, ".system_generated", "messages", "progress.json"], {
+        id: "progress",
+        sender: CHILD,
+        recipient: ROOT,
+        priority: "MESSAGE_PRIORITY_HIGH",
+        timestamp: "2026-12-18T00:05:10Z",
+        content: "Interim progress: job started.",
+      });
+      const steps = bgCommandSteps(CHILD, "run_command", { CommandLine: '"train.py"' }, "train.py");
+      yield* writeTranscript(CHILD, steps);
+
+      expect(
+        yield* readAntigravityChildrenAtWork({ ...query, toolCallIds: ["call_non_swarm"] }),
+      ).toEqual({ atWork: ["call_non_swarm"], parked: [], ended: [] });
+      expect(yield* readAntigravityDetachedChildrenAtWork(query)).toEqual([
+        {
+          nativeTaskId: "call_non_swarm",
+          childSessionId: CHILD,
+          title: "Worker",
+          prompt: "Run long job",
+          parked: false,
+        },
+      ]);
+
+      yield* writeTranscript(CHILD, [...steps, bgFinishStep(CHILD)]);
+      expect(
+        yield* readAntigravityChildrenAtWork({ ...query, toolCallIds: ["call_non_swarm"] }),
+      ).toEqual({ atWork: [], parked: [], ended: [] });
+    }),
+  );
+
+  it.effect("includes non-swarm invoke_subagent children in prompt background activity", () =>
+    Effect.gen(function* () {
+      const { profile, writeJson, writeTranscript } = yield* makeBrainStore("t3-agy-non-swarm-bg-");
+      const query = {
+        profileDirectory: profile,
+        rootSessionId: ROOT,
+        agentStartedAt: bgAgentStartedAt,
+      };
+      yield* writeJson([ROOT, ".system_generated", "subagents", `${CHILD}.json`], {
+        conversationId: CHILD,
+        subagentDescriptor: { typeName: "self", role: "Worker" },
+        state: "SUBAGENT_STATE_ALIVE",
+      });
+      const steps = bgCommandSteps(CHILD, "run_command", { CommandLine: '"train.py"' }, "train.py");
+      yield* writeTranscript(CHILD, steps);
+      expect((yield* readAntigravityPromptBackgroundActivity(query))?.holdsDeadline).toBe(true);
+
+      yield* writeTranscript(CHILD, [...steps, bgFinishStep(CHILD)]);
+      expect(yield* readAntigravityPromptBackgroundActivity(query)).toBeUndefined();
+    }),
+  );
+
+  it.effect(
+    "keeps parked swarm workers with live commands at work while timer-only workers stay parked",
+    () =>
+      Effect.gen(function* () {
+        const { profile, writeMembers, writeTranscript } = yield* makeBrainStore("t3-agy-parked-");
+        const cmdWorker = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        const timerWorker = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        const truncatedTimerWorker = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        const parked = (conversation_id: string) => ({
+          conversation_id,
+          role: "worker",
+          desired_state: "RUNNING",
+          phase: "RUNNING",
+          wake_mode: "mentions",
+        });
+        yield* writeMembers({
+          coordinator: { conversation_id: ROOT, role: "coordinator", wake_mode: "anything" },
+          cmdWorker: parked(cmdWorker),
+          timerWorker: parked(timerWorker),
+          truncatedTimerWorker: parked(truncatedTimerWorker),
+        });
+        yield* writeTranscript(
+          cmdWorker,
+          bgCommandSteps(
+            cmdWorker,
+            "run_command",
+            { CommandLine: '"ssh gpu train"' },
+            "ssh gpu train",
+          ),
+        );
+        yield* writeTranscript(
+          timerWorker,
+          bgCommandSteps(
+            timerWorker,
+            "schedule",
+            { DurationSeconds: 3600 },
+            "Timer: 1h, Prompt: Check GPU",
+          ),
+        );
+        // Planner step cut off the read tail: falls back to `Task Description: Timer:` classification.
+        yield* writeTranscript(truncatedTimerWorker, [
+          {
+            step_index: 99,
+            type: "GENERIC",
+            status: "RUNNING",
+            created_at: bgStepTime,
+            content: `Created At: ${bgStepTime}\nTool is running as a background task with task id: ${truncatedTimerWorker}/task-2\nTask Description: Timer: 1h, Prompt: Check GPU`,
+          },
+        ]);
+
+        expect(
+          yield* readAntigravityChildrenAtWork({
+            profileDirectory: profile,
+            rootSessionId: ROOT,
+            agentStartedAt: bgAgentStartedAt,
+            toolCallIds: ["call_cmd", "call_timer", "call_truncated_timer"],
+            childSessionIds: new Map([
+              ["call_cmd", [cmdWorker]],
+              ["call_timer", [timerWorker]],
+              ["call_truncated_timer", [truncatedTimerWorker]],
+            ]),
+          }),
+        ).toMatchObject({
+          atWork: ["call_cmd"],
+          parked: ["call_timer", "call_truncated_timer"],
+          ended: [],
+        });
       }),
   );
 });
