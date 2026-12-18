@@ -664,6 +664,7 @@ export interface AcpAdapterFlavor {
     readonly childSessionIds?: ReadonlyMap<string, ReadonlyArray<string>>;
     readonly parkedChildrenOnly?: boolean;
     readonly parkedTaskIds?: ReadonlyArray<string>;
+    readonly agentStartedAt: number;
   }) => Effect.Effect<{
     readonly atWork: ReadonlyArray<string>;
     readonly parked: ReadonlyArray<string>;
@@ -677,7 +678,10 @@ export interface AcpAdapterFlavor {
    * Ones this adapter no longer tracks (a restart or failed run lost them) rejoin the current run,
    * `parked` ones as idle so they are watched for a wake.
    */
-  readonly outlivingSubagentsAtWork?: (input: { readonly sessionId: string }) => Effect.Effect<
+  readonly outlivingSubagentsAtWork?: (input: {
+    readonly sessionId: string;
+    readonly agentStartedAt: number;
+  }) => Effect.Effect<
     ReadonlyArray<{
       readonly nativeTaskId: string;
       readonly childSessionId: string;
@@ -1022,6 +1026,13 @@ export type AcpSubagentTranscriptEntry = (
       readonly kind: "error";
       readonly itemId: string;
       readonly message: string;
+      readonly createdAt?: DateTime.Utc | undefined;
+    }
+  | {
+      readonly kind: "system_notice";
+      readonly itemId: string;
+      readonly message: string;
+      readonly level: "info" | "warning";
       readonly createdAt?: DateTime.Utc | undefined;
     }
 ) & {
@@ -2343,6 +2354,8 @@ function acpSubagentTranscriptEntryFingerprint(entry: AcpSubagentTranscriptEntry
       return JSON.stringify([entry.kind, entry.text]);
     case "error":
       return JSON.stringify([entry.kind, entry.message]);
+    case "system_notice":
+      return JSON.stringify([entry.kind, entry.level, entry.message]);
     case "tool":
       return JSON.stringify([
         entry.kind,
@@ -4972,6 +4985,32 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               });
               return true;
             }
+            case "system_notice": {
+              yield* emitProviderEvent({
+                type: "turn_item.updated",
+                driver,
+                turnItem: {
+                  id: providerTurnItemId(nativeItemId),
+                  threadId: subagent.childThreadId,
+                  runId: null,
+                  nodeId: subagent.childRootNodeId,
+                  providerThreadId: subagent.task.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef,
+                  parentItemId: null,
+                  ordinal,
+                  status: "completed",
+                  title: null,
+                  startedAt,
+                  completedAt: now,
+                  updatedAt: now,
+                  type: "system_notice",
+                  level: entry.level,
+                  message: entry.message,
+                },
+              });
+              return true;
+            }
             case "tool": {
               const toolCall = entry.toolCall;
               const status = entry.projectedStatus ?? toolStatus(toolCall.status);
@@ -5123,7 +5162,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   changed = true;
                   subagent.transcriptExecutionEntryIds.add(entry.itemId);
                 }
-                if (subagent.transcriptExecutionEntryIds.has(entry.itemId)) {
+                if (
+                  entry.kind !== "system_notice" &&
+                  subagent.transcriptExecutionEntryIds.has(entry.itemId)
+                ) {
                   subagent.lastTranscriptEntryKinds.set(entry.childKey ?? "", entry.kind);
                 }
               }
@@ -6363,6 +6405,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   nativeTaskIds: [...candidates.keys()],
                   childSessionIds,
                   parkedChildrenOnly: true,
+                  agentStartedAt: runtimeStartedAt,
                 });
                 // A cancelled offer can leave a reply pending after its worker has parked again.
                 const pendingReply = (taskId: string) =>
@@ -6461,6 +6504,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               ]);
               const atWork = yield* flavor.outlivingSubagentsAtWork({
                 sessionId: context.nativeThreadId,
+                agentStartedAt: runtimeStartedAt,
               });
               for (const child of atWork) {
                 if (
@@ -6510,6 +6554,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               parkedTaskIds: [...candidates]
                 .filter(([, { subagent }]) => subagent.task.parked)
                 .map(([id]) => id),
+              agentStartedAt: runtimeStartedAt,
             });
             yield* applyOutlivingSubagentsReport(context, candidates, reported, allowIdle);
             yield* watchParkedSubagents;
@@ -12026,7 +12071,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 const detachedSubagents =
                   flavor.outlivingSubagentsAtWork === undefined
                     ? []
-                    : yield* flavor.outlivingSubagentsAtWork({ sessionId: requestedSessionId });
+                    : yield* flavor.outlivingSubagentsAtWork({
+                        sessionId: requestedSessionId,
+                        agentStartedAt: runtimeStartedAt,
+                      });
                 if (detachedSubagents.every((child) => child.parked === true)) {
                   yield* runtime.cancel.pipe(
                     Effect.catchCause((cause) =>

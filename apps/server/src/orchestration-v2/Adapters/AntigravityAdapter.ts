@@ -515,6 +515,7 @@ export function makeAntigravityAcpAdapterFlavor(
             childSessionIds,
             parkedChildrenOnly,
             parkedTaskIds,
+            agentStartedAt,
           }) =>
             readAntigravityChildrenAtWork({
               profileDirectory,
@@ -523,10 +524,15 @@ export function makeAntigravityAcpAdapterFlavor(
               ...(childSessionIds === undefined ? {} : { childSessionIds }),
               ...(parkedChildrenOnly === undefined ? {} : { parkedChildrenOnly }),
               ...(parkedTaskIds === undefined ? {} : { parkedTaskIds }),
+              agentStartedAt,
             }),
           toolMayChangeOutlivingSubagents: antigravityToolMayChangeOutlivingSubagents,
-          outlivingSubagentsAtWork: ({ sessionId }) =>
-            readAntigravityDetachedChildrenAtWork({ profileDirectory, rootSessionId: sessionId }),
+          outlivingSubagentsAtWork: ({ sessionId, agentStartedAt }) =>
+            readAntigravityDetachedChildrenAtWork({
+              profileDirectory,
+              rootSessionId: sessionId,
+              agentStartedAt,
+            }),
           readSubagentTranscript: Effect.fn("AntigravityAdapter.readSubagentTranscript")(
             function* ({ sessionId, ...input }) {
               const transcript = yield* readAntigravitySubagentTranscript({

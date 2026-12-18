@@ -443,8 +443,14 @@ function deliveredSystemMessageBody(content: string): string | undefined {
   return undefined;
 }
 
-/** Extracts the delivered body from an inter-agent `<SYSTEM_MESSAGE>[Message] ... content=...</SYSTEM_MESSAGE>`. */
-function extractDeliveredSystemMessage(content: string | undefined): string | undefined {
+const BACKGROUND_TASK_SENDER = /^[A-Za-z0-9-]{1,64}\/task-\d+$/u;
+// agy emits the exit-code header before `Command output:`, so the first match is the real status.
+const COMMAND_EXIT_CODE = /^(?:The )?[Cc]ommand exited with code (\d+)\b/mu;
+
+/** Extracts sender metadata and body from `<SYSTEM_MESSAGE>[Message] ... content=...</SYSTEM_MESSAGE>`. */
+function parseDeliveredSystemMessage(
+  content: string | undefined,
+): { readonly sender: string | undefined; readonly body: string } | undefined {
   if (content === undefined) return undefined;
   const inner =
     deliveredSystemMessageBody(content) ??
@@ -453,8 +459,10 @@ function extractDeliveredSystemMessage(content: string | undefined): string | un
   const contentMarker = " content=";
   const contentIndex = inner.indexOf(contentMarker);
   if (contentIndex === -1) return undefined;
-  const text = inner.slice(contentIndex + contentMarker.length).trim();
-  return text.length > 0 ? text : undefined;
+  const body = inner.slice(contentIndex + contentMarker.length).trim();
+  if (body.length === 0) return undefined;
+  const sender = /(?:^|\s)sender=(\S+)/u.exec(inner.slice(0, contentIndex))?.[1];
+  return { sender, body };
 }
 
 /** Strips Antigravity's repeated `Created At:` / `Completed At:` header lines from `GENERIC` outputs. */
@@ -794,6 +802,7 @@ export function transcriptToSubagentEntries(
   const finalize = options.finalize === true;
   const launchPrompt = options.prompt.trim();
   const entries: Array<AcpSubagentTranscriptEntry> = [];
+  const backgroundTaskToolIndex = new Map<string, number>();
   let headCutOff = options.truncated === true;
   const openingEnd = openingEnvelopeEnd(steps, launchPrompt);
 
@@ -809,12 +818,51 @@ export function transcriptToSubagentEntries(
     headCutOff = false;
 
     if (step.type === "SYSTEM_MESSAGE") {
-      const delivered = extractDeliveredSystemMessage(step.content);
+      const delivered = parseDeliveredSystemMessage(step.content);
       if (delivered !== undefined) {
+        const { sender, body } = delivered;
+        const isTaskSender = sender !== undefined && BACKGROUND_TASK_SENDER.test(sender);
+        if (isTaskSender) {
+          const toolIndex = backgroundTaskToolIndex.get(sender);
+          const existing = toolIndex === undefined ? undefined : entries[toolIndex];
+          const finished = BACKGROUND_TASK_FINISHED.exec(body);
+          if (toolIndex !== undefined && existing?.kind === "tool" && finished?.[1] === sender) {
+            const output = body.slice(finished[0].length).trim();
+            const exitMatch = COMMAND_EXIT_CODE.exec(output);
+            const status =
+              exitMatch !== null && Number(exitMatch[1]) !== 0 ? "failed" : "completed";
+            entries[toolIndex] = {
+              ...existing,
+              projectedStatus: undefined,
+              toolCall: {
+                ...existing.toolCall,
+                status,
+                data: {
+                  ...existing.toolCall.data,
+                  ...(output.length > 0
+                    ? { rawOutput: boundAntigravityToolText(output, TOOL_OUTPUT_CAP) }
+                    : {}),
+                },
+              },
+            };
+            backgroundTaskToolIndex.delete(sender);
+            continue;
+          }
+        }
+        if (sender === "system" || isTaskSender) {
+          entries.push({
+            kind: "system_notice",
+            itemId: `${prefix}step:${step.step_index}:notice`,
+            level: sender === "system" && body.startsWith("[Notice]") ? "warning" : "info",
+            message: capText(body, STEP_TEXT_CAP),
+            createdAt,
+          });
+          continue;
+        }
         entries.push({
           kind: "user_message",
           itemId: `${prefix}step:${step.step_index}:user`,
-          text: capText(delivered, ASSISTANT_TEXT_CAP),
+          text: capText(body, ASSISTANT_TEXT_CAP),
           createdAt,
         });
       }
@@ -909,6 +957,8 @@ export function transcriptToSubagentEntries(
             ...(projectedStatus === undefined ? {} : { projectedStatus }),
             createdAt: parseTranscriptTimestamp(resultStep?.created_at) ?? createdAt,
           });
+          const bgTaskId = BACKGROUND_TASK_STARTED.exec(resultStep?.content ?? "")?.[1];
+          if (bgTaskId !== undefined) backgroundTaskToolIndex.set(bgTaskId, entries.length - 1);
         }
       }
       continue;
@@ -1509,6 +1559,7 @@ interface DiskSwarmMember {
 }
 
 const BACKGROUND_TASK_STARTED = /^Tool is running as a background task with task id: (\S+)$/mu;
+const SCHEDULE_TASK_DESCRIPTION = /^Task Description:\s*(?:Timer|Cron):/mu;
 const BACKGROUND_TASK_FINISHED = /^Task id "([^"]+)" finished with result:/u;
 const BACKGROUND_TASK_CANCELLED =
   /^(?:Created At: .*\nCompleted At: .*\n)*Task "([^"]+)" cancelled\.\s*$/u;
@@ -1547,8 +1598,8 @@ function finishedBackgroundTask(content: string) {
  * of a `manage_task` cancel call. A task announced before `agentStartedAt` belonged to an earlier
  * agent process and died with it.
  */
-function hasLiveBackgroundTask(steps: ReadonlyArray<TranscriptStep>, agentStartedAt: number) {
-  const live = new Set<string>();
+function liveBackgroundTasks(steps: ReadonlyArray<TranscriptStep>, agentStartedAt: number) {
+  const live = new Map<string, "command" | "schedule">();
   let calls: ReadonlyArray<string | undefined> = [];
   let resultIndex = 0;
   for (const step of steps) {
@@ -1576,9 +1627,18 @@ function hasLiveBackgroundTask(steps: ReadonlyArray<TranscriptStep>, agentStarte
     }
     if (!isRunningStep(step) || !recordedSince(step, agentStartedAt)) continue;
     const taskId = BACKGROUND_TASK_STARTED.exec(content)?.[1];
-    if (taskId !== undefined) live.add(taskId);
+    if (taskId !== undefined) {
+      live.set(
+        taskId,
+        call === "schedule" || SCHEDULE_TASK_DESCRIPTION.test(content) ? "schedule" : "command",
+      );
+    }
   }
-  return live.size > 0;
+  const kinds = [...live.values()];
+  return {
+    hasLiveCommand: kinds.includes("command"),
+    hasLiveSchedule: kinds.includes("schedule"),
+  };
 }
 
 async function readDiskSwarmMembersByConversationId(
@@ -1966,6 +2026,7 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
     readonly childSessionIds?: ReadonlyMap<string, ReadonlyArray<string>>;
     readonly parkedChildrenOnly?: boolean;
     readonly parkedTaskIds?: ReadonlyArray<string>;
+    readonly agentStartedAt?: number;
   }) {
     const nothing: AntigravityChildrenAtWork = { atWork: [], parked: [], ended: [] };
     if (!NATIVE_ID.test(input.rootSessionId) || input.toolCallIds.length === 0) return nothing;
@@ -2052,7 +2113,6 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         const swarmMember = swarmMembers.get(childId);
         if (swarmMember !== undefined && (swarmMember.killed || swarmMember.stopped)) continue;
         if (swarmMember !== undefined && !swarmMember.parked && !swarmMember.working) continue;
-        const matched = swarmMember?.parked === true ? parked : atWork;
         // `manage_subagents` kill only marks the record; a killed child never reports.
         const subagent = await readDetachedSubagent(profileRoot, input.rootSessionId, childId);
         if (
@@ -2082,6 +2142,7 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
             }
             if (
               !instructedSinceReport(reported, childId, childMessages, [input.rootSessionId]) &&
+              !(await hasChildTranscriptWork(profileRoot, childId, input.agentStartedAt)) &&
               !(await hasDescendantAtWork(profileRoot, [input.rootSessionId, childId]).catch(
                 () => false,
               ))
@@ -2099,6 +2160,14 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
             }
           }
         }
+        const matched = (await isParkedIdle(
+          profileRoot,
+          childId,
+          swarmMember,
+          input.agentStartedAt,
+        ))
+          ? parked
+          : atWork;
         for (const taskId of direct) {
           if (swarmMember !== undefined) rememberWorker(taskId, childId);
           matched.add(taskId);
@@ -2151,7 +2220,11 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
  */
 export const readAntigravityDetachedChildrenAtWork = Effect.fn(
   "readAntigravityDetachedChildrenAtWork",
-)(function* (input: { readonly profileDirectory: string; readonly rootSessionId: string }) {
+)(function* (input: {
+  readonly profileDirectory: string;
+  readonly rootSessionId: string;
+  readonly agentStartedAt?: number;
+}) {
   if (!NATIVE_ID.test(input.rootSessionId)) return [];
   const read = async () => {
     const children: Array<{
@@ -2185,6 +2258,7 @@ export const readAntigravityDetachedChildrenAtWork = Effect.fn(
         if (parent === null) continue;
         if (
           !instructedSinceReport(parent.reported, childId, childInbox, [input.rootSessionId]) &&
+          !(await hasChildTranscriptWork(profileRoot, childId, input.agentStartedAt)) &&
           !(await hasDescendantAtWork(profileRoot, [input.rootSessionId, childId]).catch(
             () => false,
           ))
@@ -2203,7 +2277,7 @@ export const readAntigravityDetachedChildrenAtWork = Effect.fn(
       );
       const call = launchMessage?.sourceMetadata?.tool?.toolCall;
       if (launchMessage === undefined || call === undefined) continue;
-      const parked = swarmMember?.parked === true;
+      const parked = await isParkedIdle(profileRoot, childId, swarmMember, input.agentStartedAt);
       // One `swarm add` can launch several workers that share a task; it is parked only if all are.
       const sibling = launchIds.get(call.id);
       if (sibling !== undefined) {
@@ -2241,11 +2315,40 @@ interface WorkerTranscriptProgress {
   readonly bytes: number;
   readonly lastStepIndex: number;
   readonly hasOpenToolCall: boolean;
-  /** A command the worker started is still running, also while the worker is parked. */
+  /** A non-schedule command the worker started is still running, also while parked. */
   readonly hasRunningCommand: boolean;
+  /** A passive `schedule` timer/cron started since `agentStartedAt` is still armed. */
+  readonly hasLiveSchedule: boolean;
   /** A running command with no timestamp, which counts as progress but holds nothing. */
   readonly hasUntimedRunningCommand: boolean;
 }
+
+const readChildProgress = (
+  profileRoot: string,
+  childId: string,
+  agentStartedAt: number | undefined,
+) =>
+  agentStartedAt === undefined
+    ? Promise.resolve(undefined)
+    : readWorkerTranscriptProgress(profileRoot, childId, agentStartedAt).catch(() => undefined);
+
+const isParkedIdle = async (
+  profileRoot: string,
+  childId: string,
+  swarmMember: DiskSwarmMember | undefined,
+  agentStartedAt: number | undefined,
+) =>
+  swarmMember?.parked === true &&
+  (await readChildProgress(profileRoot, childId, agentStartedAt))?.hasRunningCommand !== true;
+
+const hasChildTranscriptWork = async (
+  profileRoot: string,
+  childId: string,
+  agentStartedAt: number | undefined,
+) => {
+  const progress = await readChildProgress(profileRoot, childId, agentStartedAt);
+  return progress !== undefined && (progress.hasOpenToolCall || progress.hasRunningCommand);
+};
 
 async function readWorkerTranscriptProgress(
   profileRoot: string,
@@ -2256,6 +2359,7 @@ async function readWorkerTranscriptProgress(
     lastStepIndex: -1,
     hasOpenToolCall: false,
     hasRunningCommand: false,
+    hasLiveSchedule: false,
     hasUntimedRunningCommand: false,
   };
   const transcript = await antigravityManagedPath(
@@ -2322,11 +2426,13 @@ async function readWorkerTranscriptProgress(
       const result = resultSteps[callIndex];
       return call.name === "run_command" && result !== undefined && isRunningStep(result);
     });
+    const liveBackground = liveBackgroundTasks(steps, agentStartedAt);
     return {
       bytes: stat.size,
       lastStepIndex,
       hasOpenToolCall,
-      hasRunningCommand: (current && runsCommand) || hasLiveBackgroundTask(steps, agentStartedAt),
+      hasRunningCommand: (current && runsCommand) || liveBackground.hasLiveCommand,
+      hasLiveSchedule: liveBackground.hasLiveSchedule,
       hasUntimedRunningCommand: runsCommand && planner?.created_at === undefined,
     };
   } finally {
@@ -2355,12 +2461,18 @@ export const readAntigravityPromptBackgroundActivity = Effect.fn(
       profileRoot,
       input.rootSessionId,
     );
-    const memberIds = [...swarmMembers.entries()]
-      .flatMap(([conversationId, member]) =>
-        member.killed || member.stopped ? [] : [conversationId],
-      )
-      .sort();
-    if (memberIds.length === 0 || memberIds.length > MAX_DETACHED_CHILDREN) return undefined;
+    const memberIds = [
+      ...[...swarmMembers.entries()]
+        .flatMap(([conversationId, member]) =>
+          member.killed || member.stopped ? [] : [conversationId],
+        )
+        .sort()
+        .slice(0, MAX_DETACHED_CHILDREN),
+      ...((await listDetachedChildIds(profileRoot, input.rootSessionId)) ?? []).filter(
+        (conversationId) => !swarmMembers.has(conversationId),
+      ),
+    ];
+    if (memberIds.length === 0) return undefined;
     const transcripts: Array<[string, WorkerTranscriptProgress]> = [];
     for (const conversationId of memberIds) {
       const subagent = await readDetachedSubagent(profileRoot, input.rootSessionId, conversationId);
@@ -2381,13 +2493,16 @@ export const readAntigravityPromptBackgroundActivity = Effect.fn(
     let atWork = false;
     const progressTokens: Array<string> = [];
     for (const [conversationId, transcript] of transcripts) {
-      const working =
-        swarmMembers.get(conversationId)?.working === true ||
-        latestMembers.get(conversationId)?.working === true;
+      const isSwarmMember = swarmMembers.has(conversationId) || latestMembers.has(conversationId);
+      const working = isSwarmMember
+        ? swarmMembers.get(conversationId)?.working === true ||
+          latestMembers.get(conversationId)?.working === true
+        : transcript.hasOpenToolCall || transcript.hasRunningCommand;
+      const hasCommandOrSchedule = transcript.hasRunningCommand || transcript.hasLiveSchedule;
       const tracked = working || transcript.hasUntimedRunningCommand;
-      if (!tracked && !transcript.hasRunningCommand) continue;
+      if (!tracked && !hasCommandOrSchedule) continue;
       atWork = true;
-      holdsDeadline ||= transcript.hasRunningCommand || (working && transcript.hasOpenToolCall);
+      holdsDeadline ||= hasCommandOrSchedule || (working && transcript.hasOpenToolCall);
       if (tracked) {
         progressTokens.push(`${conversationId}:${transcript.bytes}:${transcript.lastStepIndex}`);
       }
