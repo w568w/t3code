@@ -574,6 +574,7 @@ export function makeAntigravityAcpAdapterFlavor(
               childSessionIds,
               parkedChildrenOnly,
               parkedTaskIds,
+              agentStartedAt,
             }) {
               const { models, ...report } = yield* readAntigravityChildrenAtWork({
                 profileDirectory,
@@ -582,6 +583,7 @@ export function makeAntigravityAcpAdapterFlavor(
                 ...(childSessionIds === undefined ? {} : { childSessionIds }),
                 ...(parkedChildrenOnly === undefined ? {} : { parkedChildrenOnly }),
                 ...(parkedTaskIds === undefined ? {} : { parkedTaskIds }),
+                agentStartedAt,
               });
               if (models === undefined) return report;
               const catalog = options.models === undefined ? [] : yield* options.models;
@@ -600,8 +602,12 @@ export function makeAntigravityAcpAdapterFlavor(
             },
           ),
           toolMayChangeOutlivingSubagents: antigravityToolMayChangeOutlivingSubagents,
-          outlivingSubagentsAtWork: ({ sessionId }) =>
-            readAntigravityDetachedChildrenAtWork({ profileDirectory, rootSessionId: sessionId }),
+          outlivingSubagentsAtWork: ({ sessionId, agentStartedAt }) =>
+            readAntigravityDetachedChildrenAtWork({
+              profileDirectory,
+              rootSessionId: sessionId,
+              agentStartedAt,
+            }),
           readSubagentTranscript: wrapSubagentTranscriptReader(
             profileDirectory,
             readAntigravitySubagentTranscript,
