@@ -105,6 +105,10 @@ export function parseFileUriToWorkspaceRelativePath(
   return normalizedFile.slice(normalizedRoot.length + 1);
 }
 
+const THREAD_SWARM_CACHE_IDLE_TTL_MS = 5 * 60_000;
+// Covers the delay between clicking a sidecar:// link and ThreadSwarmPanel mounting to subscribe.
+const PENDING_SWARM_TAB_IDLE_TTL_MS = 60_000;
+
 const NULL_ACCESS_ATOM = Atom.make<null>(null);
 
 const swarmPanelAccessAtom = Atom.family((environmentId: EnvironmentId) =>
@@ -120,14 +124,12 @@ const swarmPanelAccessAtom = Atom.family((environmentId: EnvironmentId) =>
 );
 
 const threadSwarmInfoAtom = Atom.family((_threadKey: string) =>
-  Atom.make<ThreadSwarmInfo | null>(null),
+  Atom.make<ThreadSwarmInfo | null>(null).pipe(Atom.setIdleTTL(THREAD_SWARM_CACHE_IDLE_TTL_MS)),
 );
 
 const pendingSwarmTabAtom = Atom.family((_threadKey: string) =>
-  Atom.make<PendingSwarmTab | null>(null),
+  Atom.make<PendingSwarmTab | null>(null).pipe(Atom.setIdleTTL(PENDING_SWARM_TAB_IDLE_TTL_MS)),
 );
-
-const lastProbeKeyByThread = new Map<string, string>();
 
 export function useSwarmPanelAccess(environmentId: EnvironmentId | null): DeviceHubAccess | null {
   const result = useAtomValue(
@@ -158,6 +160,10 @@ export function usePendingSwarmTab(threadRef: ScopedThreadRef): PendingSwarmTab 
   return useAtomValue(pendingSwarmTabAtom(scopedThreadKey(threadRef)));
 }
 
+export function readPendingSwarmTab(threadRef: ScopedThreadRef): PendingSwarmTab | null {
+  return appAtomRegistry.get(pendingSwarmTabAtom(scopedThreadKey(threadRef)));
+}
+
 export function openSwarmPanel(ref: ScopedThreadRef, tab?: SwarmPanelSubTab | null): void {
   if (tab != null) {
     const atom = pendingSwarmTabAtom(scopedThreadKey(ref));
@@ -182,42 +188,46 @@ async function fetchInfo(
   access: DeviceHubAccess,
   threadId: string,
   signal?: AbortSignal,
-): Promise<ThreadSwarmInfo | null> {
+): Promise<ThreadSwarmInfo | number> {
   const url = withDeviceHubQuery(
     `${access.httpBase.replace(/\/+$/, "")}/threads/${encodeURIComponent(threadId)}/info`,
     access,
   );
-  const response = await fetch(url, {
-    credentials: access.credentials ? "include" : "omit",
-    ...(signal ? { signal } : {}),
-  });
-  if (!response.ok) return null;
-  return (await response.json()) as ThreadSwarmInfo;
+  try {
+    const response = await fetch(url, {
+      credentials: access.credentials ? "include" : "omit",
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok) return response.status;
+    return (await response.json()) as ThreadSwarmInfo;
+  } catch {
+    return 0;
+  }
 }
 
 export async function refreshThreadSwarmInfo(
   threadRef: ScopedThreadRef,
-  access?: DeviceHubAccess | null,
   signal?: AbortSignal,
 ): Promise<ThreadSwarmInfo | null> {
-  const resolved = access ?? (await readSwarmPanelAccess(threadRef.environmentId, false));
-  if (!resolved) return null;
-  let fetched = await fetchInfo(resolved, threadRef.threadId, signal).catch(() => null);
-  if (fetched === null && !signal?.aborted) {
+  const resolved = await readSwarmPanelAccess(threadRef.environmentId, false);
+  if (!resolved || signal?.aborted) return null;
+  let result = await fetchInfo(resolved, threadRef.threadId, signal);
+  if (result === 401 && !signal?.aborted) {
     const fresh = await readSwarmPanelAccess(threadRef.environmentId, true);
-    if (fresh) {
-      fetched = await fetchInfo(fresh, threadRef.threadId, signal).catch(() => null);
+    if (fresh && !signal?.aborted) {
+      result = await fetchInfo(fresh, threadRef.threadId, signal);
     }
   }
-  if (fetched !== null && !signal?.aborted) {
-    appAtomRegistry.set(threadSwarmInfoAtom(scopedThreadKey(threadRef)), fetched);
+  if (typeof result === "object" && !signal?.aborted) {
+    appAtomRegistry.set(threadSwarmInfoAtom(scopedThreadKey(threadRef)), result);
+    return result;
   }
-  return fetched;
+  return null;
 }
 
 /**
- * Probes Antigravity swarm state for a server thread whenever subagent/run activity changes,
- * storing the latest snapshot in a shared per-thread atom read by both ChatView and ThreadSwarmPanel.
+ * Probes Antigravity swarm state for a server thread on mount and whenever subagent/run activity
+ * changes, storing the latest snapshot in a shared per-thread atom read by ChatView and ThreadSwarmPanel.
  */
 export function useThreadSwarm(input: {
   readonly threadRef: ScopedThreadRef | null;
@@ -232,26 +242,36 @@ export function useThreadSwarm(input: {
     (input.selectedDriverKind === "antigravity" ||
       (input.providerThreads?.some((providerThread) => providerThread.driver === "antigravity") ??
         false));
-  const targetRef = isAntigravity ? input.threadRef : null;
-  const access = useSwarmPanelAccess(targetRef?.environmentId ?? null);
+  const targetEnvId = isAntigravity ? input.threadRef.environmentId : null;
+  const targetThreadId = isAntigravity ? input.threadRef.threadId : null;
+  const targetKey =
+    targetEnvId !== null && targetThreadId !== null
+      ? scopedThreadKey({ environmentId: targetEnvId, threadId: targetThreadId })
+      : null;
+  const accessHttpBase = useSwarmPanelAccess(targetEnvId)?.httpBase ?? null;
   const info = useAtomValue(
-    targetRef === null ? NULL_SWARM_INFO_ATOM : threadSwarmInfoAtom(scopedThreadKey(targetRef)),
+    targetKey === null ? NULL_SWARM_INFO_ATOM : threadSwarmInfoAtom(targetKey),
   );
   const refreshKey = input.refreshKey;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- probes server-side Antigravity swarm existence when subagent/run activity changes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- probes server-side Antigravity swarm existence on mount and when subagent/run activity changes
   useEffect(() => {
-    if (!targetRef || !access) return;
-    const threadKey = scopedThreadKey(targetRef);
-    const probeKey = `${access.httpBase}:${refreshKey}`;
-    if (lastProbeKeyByThread.get(threadKey) === probeKey) return;
-    lastProbeKeyByThread.set(threadKey, probeKey);
+    if (targetEnvId === null || targetThreadId === null || accessHttpBase === null) return;
     const controller = new AbortController();
-    void refreshThreadSwarmInfo(targetRef, access, controller.signal);
+    void refreshThreadSwarmInfo(
+      { environmentId: targetEnvId, threadId: targetThreadId },
+      controller.signal,
+    );
     return () => controller.abort();
-  }, [targetRef, access, refreshKey]);
+  }, [
+    targetEnvId,
+    targetThreadId,
+    accessHttpBase,
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- refreshKey triggers re-probing when subagent or run activity changes
+    refreshKey,
+  ]);
 
-  return targetRef === null || info === null ? EMPTY_SWARM_INFO : info;
+  return targetKey === null || info === null ? EMPTY_SWARM_INFO : info;
 }
 
 const NULL_SWARM_INFO_ATOM = Atom.make<ThreadSwarmInfo | null>(null);
