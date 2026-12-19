@@ -532,7 +532,11 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
     Schema.Struct({ browserContextId: Schema.String }),
   );
 
-  const openPage = Effect.fnUntraced(function* (width: number, appearance: ThemeAppearance) {
+  const openPage = Effect.fnUntraced(function* (
+    width: number,
+    appearance: ThemeAppearance,
+    deviceScaleFactor: number,
+  ) {
     const { targetId } = yield* send(
       "Target.createTarget",
       { url: "about:blank", browserContextId },
@@ -586,7 +590,7 @@ const launchBrowser = Effect.fnUntraced(function* (input: {
     );
     yield* send(
       "Emulation.setDeviceMetricsOverride",
-      { width, height: VIEWPORT_HEIGHT, deviceScaleFactor: 1, mobile: false },
+      { width, height: VIEWPORT_HEIGHT, deviceScaleFactor, mobile: false },
       Ignored,
       sessionId,
     );
@@ -716,6 +720,8 @@ export const captureHtmlScreenshot = Effect.fn("headlessChrome.captureHtmlScreen
     readonly width: number;
     readonly urlFragment: string;
     readonly appearance: ThemeAppearance;
+    readonly deviceScaleFactor?: number | undefined;
+    readonly maxCaptureHeight?: number | undefined;
   }) {
     const path = yield* Path.Path;
     const directory = yield* scratchDirectory;
@@ -724,13 +730,18 @@ export const captureHtmlScreenshot = Effect.fn("headlessChrome.captureHtmlScreen
       noSandbox: input.noSandbox,
       profileDirectory: path.join(directory, "profile"),
     });
-    const page = yield* browser.openPage(input.width, input.appearance);
+    const page = yield* browser.openPage(
+      input.width,
+      input.appearance,
+      input.deviceScaleFactor ?? 1,
+    );
     const { contentHeight, hasStretchableSvgText } = yield* page.load(
       pageBody(input.html),
       input.urlFragment,
       true,
     );
-    const capturedHeight = Math.max(1, Math.min(contentHeight, MAX_CAPTURE_HEIGHT));
+    const maxCaptureHeight = input.maxCaptureHeight ?? MAX_CAPTURE_HEIGHT;
+    const capturedHeight = Math.max(1, Math.min(contentHeight, maxCaptureHeight));
     const png = yield* page.screenshot(capturedHeight);
     const consoleMessages = [...page.consoleMessages(), ...browser.fakeIpNote()];
     if (hasStretchableSvgText) {
@@ -772,7 +783,7 @@ export const measureHtmlRender = Effect.fn("headlessChrome.measureHtmlRender")(f
   yield* Effect.forEach(
     input.widths,
     (width) =>
-      browser.openPage(width, "dark").pipe(
+      browser.openPage(width, "dark", 1).pipe(
         Effect.flatMap((page) =>
           Effect.gen(function* () {
             const { contentHeight } = yield* page.load(body, input.urlFragment);
