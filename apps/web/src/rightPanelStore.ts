@@ -30,6 +30,7 @@ const RIGHT_PANEL_KINDS = [
   "pull-request",
   "pull-requests",
   "subagents",
+  "swarm",
   "issue",
   "thread",
   "linked-thread",
@@ -94,6 +95,7 @@ export type RightPanelSurface =
     }
   | { id: "pull-requests"; kind: "pull-requests" }
   | { id: "subagents"; kind: "subagents" }
+  | { id: "swarm"; kind: "swarm" }
   /**
    * An issue opened in the issues list's shared panel, or beside a thread. Like `pull-request`,
    * the reference lives in the id so several issues can stay open as peer tabs.
@@ -174,6 +176,7 @@ export interface ThreadRightPanelState {
   maximized?: true;
   proactiveDiffTurnId?: RunId;
   proactiveSubagentsKey?: string;
+  proactiveSwarmKey?: string;
   proactivePullRequestsKey?: string;
 }
 
@@ -204,6 +207,11 @@ interface RightPanelStoreState {
           kind: "subagents";
           key: string;
           /** The active thread tab shows no composer (read-only, or hidden by a pop-out), so it yields like any other tab. */
+          activeThreadYields?: boolean;
+        }
+      | {
+          kind: "swarm";
+          key: string;
           activeThreadYields?: boolean;
         }
       | { kind: "diff"; turnId: RunId },
@@ -362,6 +370,8 @@ const singletonSurface = (
       return { id: "pull-requests", kind };
     case "subagents":
       return { id: "subagents", kind };
+    case "swarm":
+      return { id: "swarm", kind };
     case "device":
       return { id: "device", kind };
   }
@@ -1128,9 +1138,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               proactiveDiffTurnId: request.turnId,
             }));
           }
-          if (request.kind === "subagents") {
+          if (request.kind === "subagents" || request.kind === "swarm") {
             const current = selectThreadRightPanelState(state.byThreadKey, ref);
-            if (subagentsKeyAlreadySeen(current.proactiveSubagentsKey, request.key)) {
+            const isSubagents = request.kind === "subagents";
+            const seen = isSubagents
+              ? subagentsKeyAlreadySeen(current.proactiveSubagentsKey, request.key)
+              : !activateExisting && current.proactiveSwarmKey === request.key;
+            if (seen) {
+              if (!isSubagents) return state;
               // Keep a seen child's new aliases, so it stays seen once its older records drop out.
               const merged = mergeSubagentsKeys(current.proactiveSubagentsKey, request.key);
               if (merged === current.proactiveSubagentsKey) return state;
@@ -1142,7 +1157,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             const alreadyInSurfaces =
               !activateExisting &&
               current.isOpen &&
-              current.surfaces.some((entry) => entry.id === "subagents");
+              current.surfaces.some((entry) => entry.id === request.kind);
             opened =
               (state.userActionRevisionByThreadKey[threadKey] ?? 0) ===
                 expectedUserActionRevision && !alreadyInSurfaces;
@@ -1152,10 +1167,18 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               !current.isOpen ||
               current.surfaces.find((entry) => entry.id === current.activeSurfaceId)?.kind !==
                 "thread";
-            // Record the union of offered ids even when refused, so an omitted child shrinking the key does not reopen.
             return automaticUpdate(state, threadKey, (thread) => ({
-              ...(opened ? upsertSurface(thread, singletonSurface("subagents"), activate) : thread),
-              proactiveSubagentsKey: mergeSubagentsKeys(thread.proactiveSubagentsKey, request.key),
+              ...(opened
+                ? upsertSurface(thread, singletonSurface(request.kind), activate)
+                : thread),
+              ...(isSubagents
+                ? {
+                    proactiveSubagentsKey: mergeSubagentsKeys(
+                      thread.proactiveSubagentsKey,
+                      request.key,
+                    ),
+                  }
+                : { proactiveSwarmKey: request.key }),
             }));
           }
           const current = selectThreadRightPanelState(state.byThreadKey, ref);

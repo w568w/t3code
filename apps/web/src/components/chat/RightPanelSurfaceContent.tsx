@@ -15,6 +15,7 @@ import { lazy, Suspense, useState } from "react";
 import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
 import { ThreadSubagentsPanel } from "./ThreadSubagentsPanel";
+import { ThreadSwarmPanel } from "./ThreadSwarmPanel";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
 import type { ShortcutMatchContext } from "../../keybindings";
 import { trackRequiredChunkLoad } from "../../lib/chunkReloadGuard";
@@ -105,6 +106,7 @@ interface RightPanelSurfaceContentProps {
   readonly files: RightPanelFileProps;
   readonly sideChatParentPanel: SideChatParentPanel;
   readonly onBackToSubagents?: (() => void) | undefined;
+  readonly onOpenSwarm?: (() => void) | undefined;
   readonly onOpenInMainView?:
     | ((surface: Extract<RightPanelSurface, { kind: "thread" | "linked-thread" }>) => void)
     | undefined;
@@ -408,7 +410,21 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
         </Suspense>
       );
     case "subagents":
-      return <ThreadSubagentsPanel key={scopedThreadKey(threadRef)} threadRef={threadRef} />;
+      return (
+        <ThreadSubagentsPanel
+          key={scopedThreadKey(threadRef)}
+          threadRef={threadRef}
+          onOpenSwarm={props.onOpenSwarm}
+        />
+      );
+    case "swarm":
+      return (
+        <ThreadSwarmPanel
+          key={scopedThreadKey(threadRef)}
+          threadRef={threadRef}
+          workspaceRoot={props.files.workspaceRoot}
+        />
+      );
     case "thread":
       // Not lazy: revealing a suspended tiptap editor tears down its view and crashes the composer.
       return (

@@ -1649,7 +1649,7 @@ function liveBackgroundTasks(steps: ReadonlyArray<TranscriptStep>, agentStartedA
   };
 }
 
-async function readDiskSwarmMembersByConversationId(
+export async function readDiskSwarmMembersByConversationId(
   profileRoot: string,
   rootSessionId: string,
 ): Promise<ReadonlyMap<string, DiskSwarmMember>> {
