@@ -17,6 +17,7 @@ import { HtmlRenderDocument } from "../files/BrowserDocumentFrame";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { HtmlRenderDialog } from "./HtmlRenderDialog";
+import { HtmlRenderExportMenu } from "./HtmlRenderExportMenu";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -100,7 +101,16 @@ export function HtmlRenderFrame(props: {
             }}
             onFullscreenChange={onFullscreenChange}
           />
-          <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
+          <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 has-data-popup-open:opacity-100 has-data-[exporting]:opacity-100 pointer-coarse:opacity-100">
+            <HtmlRenderExportMenu
+              environmentId={props.environmentId}
+              attachmentId={attachmentId}
+              title={title}
+              width={width}
+              variant="glass"
+              size="icon-xs"
+              tooltipSide="left"
+            />
             <SharedTooltipTrigger
               render={
                 <Button
@@ -137,6 +147,7 @@ export function HtmlRenderFrame(props: {
           </div>
           {expandedSrc !== null ? (
             <HtmlRenderDialog
+              environmentId={props.environmentId}
               src={expandedSrc}
               htmlRender={props.htmlRender}
               threadRef={props.threadRef}
