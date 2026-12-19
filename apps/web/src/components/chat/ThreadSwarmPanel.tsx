@@ -9,6 +9,7 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import {
   buildSwarmPanelIframeUrl,
   parseFileUriToWorkspaceRelativePath,
+  readPendingSwarmTab,
   readSwarmPanelAccess,
   refreshThreadSwarmInfo,
   usePendingSwarmTab,
@@ -52,20 +53,32 @@ export function ThreadSwarmPanel(props: {
   readonly workspaceRoot: string | undefined;
 }) {
   const { threadRef, workspaceRoot } = props;
+  const { environmentId, threadId } = threadRef;
   const gt = useGT();
-  const access = useSwarmPanelAccess(threadRef.environmentId);
+  const accessReady = useSwarmPanelAccess(environmentId) !== null;
   const info = useThreadSwarmInfoValue(threadRef);
   const pendingTab = usePendingSwarmTab(threadRef);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [iframeReady, setIframeReady] = useState(false);
 
-  // Freeze the iframe URL on first non-null access so ticket refreshes never reload the mounted board.
+  // Resolve a fresh media ticket once on mount and freeze the iframe URL so later refreshes never reload the board.
   const [frozenSrc, setFrozenSrc] = useState<string | null>(null);
   const [initialTabRequestId, setInitialTabRequestId] = useState<number>(0);
-  if (frozenSrc === null && access !== null) {
-    setFrozenSrc(buildSwarmPanelIframeUrl(access, threadRef.threadId, pendingTab?.tab ?? null));
-    setInitialTabRequestId(pendingTab?.requestId ?? 0);
-  }
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mints a fresh ticket once on mount so an expired cached ticket cannot 401 the iframe load
+  useEffect(() => {
+    if (frozenSrc !== null || !accessReady) return;
+    let cancelled = false;
+    void (async () => {
+      const fresh = await readSwarmPanelAccess(environmentId, true);
+      if (cancelled || fresh === null) return;
+      const latestPending = readPendingSwarmTab({ environmentId, threadId });
+      setFrozenSrc(buildSwarmPanelIframeUrl(fresh, threadId, latestPending?.tab ?? null));
+      setInitialTabRequestId(latestPending?.requestId ?? 0);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [accessReady, environmentId, frozenSrc, threadId]);
   const iframeOrigin = frozenSrc ? new URL(frozenSrc).origin : null;
 
   const postTheme = useStableCallback(() => {
@@ -134,7 +147,7 @@ export function ThreadSwarmPanel(props: {
         const openByConversationId = async () => {
           let targetThreadId = info?.memberThreads[conversationId];
           if (!targetThreadId) {
-            const refreshed = await refreshThreadSwarmInfo(threadRef, access);
+            const refreshed = await refreshThreadSwarmInfo(threadRef);
             targetThreadId = refreshed?.memberThreads[conversationId];
           }
           if (!targetThreadId) {
@@ -172,7 +185,7 @@ export function ThreadSwarmPanel(props: {
 
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [access, gt, iframeOrigin, info, postTheme, threadRef, workspaceRoot]);
+  }, [gt, iframeOrigin, info, postTheme, threadRef, workspaceRoot]);
 
   if (!frozenSrc) {
     return (
