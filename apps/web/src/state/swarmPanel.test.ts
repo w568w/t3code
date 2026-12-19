@@ -1,13 +1,15 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { beforeEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { selectThreadRightPanelState, useRightPanelStore } from "../rightPanelStore";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   buildSwarmPanelIframeUrl,
   openSwarmPanel,
   parseFileUriToWorkspaceRelativePath,
   parseSwarmSidecarHref,
+  readPendingSwarmTab,
 } from "./swarmPanel";
 
 const refA = scopeThreadRef(EnvironmentId.make("env-a"), ThreadId.make("thread-a"));
@@ -75,6 +77,10 @@ describe("rightPanelStore swarm surface", () => {
     });
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("opens swarm surface without persisting ephemeral tab request fields in rightPanelStore", () => {
     openSwarmPanel(refA, "graph");
     const state = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
@@ -100,5 +106,13 @@ describe("rightPanelStore swarm surface", () => {
     expect(
       selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).isOpen,
     ).toBe(false);
+  });
+
+  it("retains pendingSwarmTab across scheduled ticks before ThreadSwarmPanel subscribes", () => {
+    appAtomRegistry.reset();
+    vi.useFakeTimers();
+    openSwarmPanel(refA, "graph");
+    vi.advanceTimersByTime(1_000);
+    expect(readPendingSwarmTab(refA)).toEqual({ tab: "graph", requestId: 1 });
   });
 });
