@@ -51,6 +51,7 @@ import {
   MailIcon,
   MessageSquareIcon,
   MessageSquareWarningIcon,
+  NetworkIcon,
   OctagonAlertIcon,
   PresentationIcon,
   StarIcon,
@@ -161,6 +162,7 @@ import { cn } from "../lib/utils";
 import { resolveRemoteOpenState, useRemoteOpenResolution } from "../remoteOpen";
 import { rightPanelHostRef, startPanelOpen, useRightPanelStore } from "../rightPanelStore";
 import { FileLinkOpenerContext } from "./files/fileLinkOpener";
+import { openSwarmPanel, parseSwarmSidecarHref } from "../state/swarmPanel";
 import { useDiffPanelStore } from "../diffPanelStore";
 import { findLatestTurnChangingFile } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { useOpenIssueLink } from "../lib/openIssueLink";
@@ -1736,6 +1738,25 @@ const CHAT_MARKDOWN_COMPONENTS = {
         />
       ) : (
         <span>{label ?? gt`Thread`}</span>
+      );
+    }
+    const swarmLink = href ? parseSwarmSidecarHref(href) : null;
+    if (swarmLink) {
+      const written = hastPlainTextDeep(node).trim();
+      const label =
+        written.length > 0 && parseSwarmSidecarHref(written) === null ? written : gt`Open Swarm`;
+      return threadRef ? (
+        <button
+          type="button"
+          data-swarm-sidecar-link=""
+          onClick={() => openSwarmPanel(threadRef, swarmLink.tab)}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/60 px-2 py-0.5 align-baseline text-xs font-medium text-foreground transition-colors hover:bg-accent"
+        >
+          <NetworkIcon aria-hidden className="size-3 shrink-0" />
+          <span>{label}</span>
+        </button>
+      ) : (
+        <span>{label}</span>
       );
     }
     if (contextReference) {
