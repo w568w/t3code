@@ -358,3 +358,33 @@ export const AssetAccessError = Schema.Union([
   AssetSigningKeyLoadError,
 ]);
 export type AssetAccessError = typeof AssetAccessError.Type;
+
+export const AssetExportHtmlRenderPngTheme = Schema.Struct({
+  appearance: Schema.Literals(["light", "dark"]),
+  variables: Schema.Record(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+    Schema.String.check(Schema.isMaxLength(512)),
+  ),
+});
+export type AssetExportHtmlRenderPngTheme = typeof AssetExportHtmlRenderPngTheme.Type;
+
+export const AssetExportHtmlRenderPngInput = Schema.Struct({
+  attachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  width: Schema.Finite,
+  theme: AssetExportHtmlRenderPngTheme,
+});
+export type AssetExportHtmlRenderPngInput = typeof AssetExportHtmlRenderPngInput.Type;
+
+export const AssetExportHtmlRenderPngResult = Schema.Struct({
+  pngBase64: Schema.String,
+  contentHeight: NonNegativeInt,
+  capturedHeight: NonNegativeInt.check(Schema.isGreaterThanOrEqualTo(1)),
+});
+export type AssetExportHtmlRenderPngResult = typeof AssetExportHtmlRenderPngResult.Type;
+
+export class AssetExportHtmlRenderPngError extends Schema.TaggedError<AssetExportHtmlRenderPngError>()(
+  "AssetExportHtmlRenderPngError",
+  {
+    message: Schema.String,
+  },
+) {}
