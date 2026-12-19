@@ -43,6 +43,7 @@ import {
   ChevronDownIcon,
   GitBranchIcon,
   GitForkIcon,
+  NetworkIcon,
   SquareIcon,
 } from "lucide-react";
 import { createContext, Fragment, use, useState, type ReactNode } from "react";
@@ -822,18 +823,31 @@ function SubagentRowItem(props: {
   );
 }
 
-export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+export function ThreadSubagentsPanel({
+  threadRef,
+  onOpenSwarm,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly onOpenSwarm?: (() => void) | undefined;
+}) {
   const configs = useServerConfigs();
   if (configs.get(threadRef.environmentId) === undefined) return null;
   return (
     <EnabledThreadSubagentsPanel
       key={`${threadRef.environmentId}:${threadRef.threadId}`}
       threadRef={threadRef}
+      onOpenSwarm={onOpenSwarm}
     />
   );
 }
 
-function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+function EnabledThreadSubagentsPanel({
+  threadRef,
+  onOpenSwarm,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly onOpenSwarm?: (() => void) | undefined;
+}) {
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
@@ -983,6 +997,19 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
         }}
       >
         <div data-testid="thread-subagents-panel" className="flex h-full min-h-0 flex-col">
+          {onOpenSwarm ? (
+            <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2.5 py-1.5">
+              <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                <NetworkIcon aria-hidden className="size-3.5 shrink-0" />
+                <span className="truncate">
+                  <T>Antigravity Swarm active</T>
+                </span>
+              </span>
+              <Button size="xs" variant="outline" onClick={onOpenSwarm}>
+                <T>Open Swarm panel</T>
+              </Button>
+            </div>
+          ) : null}
           <ScrollArea scrollFade className="min-h-0 flex-1">
             <div className="flex flex-col p-1.5">
               <ul aria-label={gt`Subagents`} className="m-0 flex list-none flex-col p-0">

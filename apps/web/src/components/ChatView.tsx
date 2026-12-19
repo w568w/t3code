@@ -377,6 +377,7 @@ import type {
   TimelineTurnNavigation,
 } from "./chat/MessagesTimeline";
 import { ThreadTimeline } from "./chat/ThreadTimeline";
+import { useThreadSwarm } from "../state/swarmPanel";
 import { NativeChildWorkDialog } from "./chat/NativeChildWorkDialog";
 import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
@@ -2538,6 +2539,13 @@ export default function ChatView(props: ChatViewProps) {
       )
     : linkedThreadPullRequestKey;
   const activeRunningTurnId = activeRuntime?.activeRunId ?? null;
+  const swarmInfo = useThreadSwarm({
+    threadRef: activeThreadRef,
+    isServerThread,
+    selectedDriverKind: selectedProviderEntry?.driverKind,
+    providerThreads: serverProjection?.providerThreads,
+    refreshKey: `${projectedSubagents.length}:${activeRunningTurnId ?? ""}:${activeThreadShell?.runningSubagentCount ?? 0}`,
+  });
   useProactivePanels({
     threadRef: isServerThread && !embedded ? activeThreadRef : null,
     enabled: settings.proactivePanelsEnabled && !shouldUsePlanSidebarSheet && !embedded,
@@ -2559,6 +2567,7 @@ export default function ChatView(props: ChatViewProps) {
     subagentsKey: proactiveSubagents.key,
     activeSubagentsKey: proactiveSubagents.activeKey,
     hasActiveSubagents,
+    swarmKey: swarmInfo.available ? swarmInfo.swarmId : null,
     onDiffPanelOpen,
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- consumes a pending maximize request from the right panel store once the panel can maximize
@@ -2938,6 +2947,7 @@ export default function ChatView(props: ChatViewProps) {
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
     addSubagentsSurfaceStable,
+    addSwarmSurfaceStable,
     closePreviewPanelStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,
@@ -4053,6 +4063,7 @@ export default function ChatView(props: ChatViewProps) {
       onCloseSurface={closeRightPanelSurface}
       sideChatParentPanel={sideChatParentPanel}
       onBackToSubagents={subagentsSurfaceAvailable ? addSubagentsSurfaceStable : undefined}
+      onOpenSwarm={swarmInfo.available ? addSwarmSurfaceStable : undefined}
       onOpenInMainView={openSurfaceInMainView}
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,
@@ -4937,6 +4948,7 @@ export default function ChatView(props: ChatViewProps) {
           onAddPullRequests={addPullRequestsSurfaceStable}
           onAddDevice={addDeviceSurfaceStable}
           onAddSubagents={isServerThread ? addSubagentsSurfaceStable : undefined}
+          onAddSwarm={swarmInfo.available ? addSwarmSurfaceStable : undefined}
           onAddSideChat={sideChatsOffered ? openSideChatStable : undefined}
           browserAvailable={canOperatePreview && browserAvailable}
           terminalAvailable={activeProject !== null && canOperateTerminal}

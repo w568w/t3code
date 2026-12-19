@@ -54,6 +54,7 @@ export function useProactivePanels(input: {
   readonly subagentsKey: string | null;
   readonly activeSubagentsKey: string | null;
   readonly hasActiveSubagents: boolean;
+  readonly swarmKey?: string | null;
   readonly onDiffPanelOpen: (() => void) | undefined;
 }) {
   const {
@@ -77,6 +78,7 @@ export function useProactivePanels(input: {
     subagentsKey: proactiveSubagentsKey,
     activeSubagentsKey: proactiveActiveSubagentsKey,
     hasActiveSubagents,
+    swarmKey: proactiveSwarmKey = null,
     onDiffPanelOpen,
   } = input;
   const proactivePanelObservationRef = useRef<ReturnType<
@@ -152,8 +154,30 @@ export function useProactivePanels(input: {
       targetKey: shouldDeferLink ? (previousTargetKey ?? null) : proactivePullRequestsKey,
       subagentsKey: shouldDeferSubagents ? previousSubagentsKey : proactiveSubagentsKey,
     };
+    const activeChildRef =
+      openSurface?.kind === "thread"
+        ? scopeThreadRef(threadRef.environmentId, openSurface.threadId)
+        : null;
+    const activeThreadKind =
+      activeChildRef === null
+        ? null
+        : sideThreadKindOf(readThreadShell(activeChildRef)?.source ?? null);
+    // A pop-out shows no conversation tabs, and a child in its own window leaves a placeholder here.
+    const activeThreadYields =
+      poppedOut ||
+      (activeChildRef !== null && isThreadPoppedOut(activeChildRef)) ||
+      (activeThreadKind !== null && sideThreadComposer(activeThreadKind) === "read-only");
+
     let openedProactive = false;
+    if (proactivePanelsEnabled && !threadDetailLoading && proactiveSwarmKey !== null) {
+      openedProactive = panels.openProactive(
+        threadRef,
+        { kind: "swarm", key: proactiveSwarmKey, activeThreadYields },
+        userActionRevision,
+      );
+    }
     const openSubagentsFirst =
+      !openedProactive &&
       eligibleSubagents &&
       proactiveSubagentsKey !== null &&
       !shouldDeferSubagents &&
@@ -168,25 +192,9 @@ export function useProactivePanels(input: {
         observedUserActionRevision: userActionRevision,
         currentUserActionRevision: panels.getUserActionRevision(threadRef),
       });
-      const activeChildRef =
-        openSurface?.kind === "thread"
-          ? scopeThreadRef(threadRef.environmentId, openSurface.threadId)
-          : null;
-      const activeThreadKind =
-        activeChildRef === null
-          ? null
-          : sideThreadKindOf(readThreadShell(activeChildRef)?.source ?? null);
       openedProactive = panels.openProactive(
         threadRef,
-        {
-          kind: "subagents",
-          key: proactiveSubagentsKey,
-          // A pop-out shows no conversation tabs, and a child in its own window leaves a placeholder here.
-          activeThreadYields:
-            poppedOut ||
-            (activeChildRef !== null && isThreadPoppedOut(activeChildRef)) ||
-            (activeThreadKind !== null && sideThreadComposer(activeThreadKind) === "read-only"),
-        },
+        { kind: "subagents", key: proactiveSubagentsKey, activeThreadYields },
         subagentsOfferRevision,
       );
     }
@@ -283,6 +291,7 @@ export function useProactivePanels(input: {
     proactivePullRequestsKey,
     proactiveActiveSubagentsKey,
     proactiveSubagentsKey,
+    proactiveSwarmKey,
     pullRequestsCapabilityKnown,
     pullRequestsSurfaceAvailable,
     supportsPullRequests,

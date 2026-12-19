@@ -41,6 +41,7 @@ import {
   MailIcon,
   MessageSquareIcon,
   MessageSquareWarningIcon,
+  NetworkIcon,
   OctagonAlertIcon,
   PresentationIcon,
   StarIcon,
@@ -158,6 +159,7 @@ import { hostEnvironmentIdAtom, primaryEnvironmentIdAtom } from "../state/primar
 import { cn } from "../lib/utils";
 import { resolveRemoteOpenState, useRemoteOpenResolution } from "../remoteOpen";
 import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
+import { openSwarmPanel, parseSwarmSidecarHref } from "../state/swarmPanel";
 import { useDiffPanelStore } from "../diffPanelStore";
 import { repositoryFilePath } from "@t3tools/client-runtime/state/thread-repositories";
 import { useOpenIssueLink } from "../lib/openIssueLink";
@@ -472,6 +474,7 @@ function markdownUrlTransform(href: string) {
   if (parseAssistantCitationHref(href)) return href;
   if (parseComposerContextHref(href)) return href;
   if (parseThreadLinkHref(href)) return href;
+  if (parseSwarmSidecarHref(href)) return href;
   if (isWindowsDrivePathHref(href)) return href;
   if (isLocalEditorFileHref(href)) return href;
   if (parseMarkdownSandboxFileLink(href)) return href;
@@ -1666,6 +1669,25 @@ const CHAT_MARKDOWN_COMPONENTS = {
         />
       ) : (
         <span>{label ?? gt`Thread`}</span>
+      );
+    }
+    const swarmLink = href ? parseSwarmSidecarHref(href) : null;
+    if (swarmLink) {
+      const written = hastPlainTextDeep(node).trim();
+      const label =
+        written.length > 0 && parseSwarmSidecarHref(written) === null ? written : gt`Open Swarm`;
+      return threadRef ? (
+        <button
+          type="button"
+          data-swarm-sidecar-link=""
+          onClick={() => openSwarmPanel(threadRef, swarmLink.tab)}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/70 bg-muted/60 px-2 py-0.5 align-baseline text-xs font-medium text-foreground transition-colors hover:bg-accent"
+        >
+          <NetworkIcon aria-hidden className="size-3 shrink-0" />
+          <span>{label}</span>
+        </button>
+      ) : (
+        <span>{label}</span>
       );
     }
     const contextReference = href ? parseComposerContextHref(href) : null;
