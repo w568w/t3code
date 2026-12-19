@@ -54,6 +54,7 @@ import {
   Files,
   Globe2,
   MessagesSquare,
+  Network,
   Plus,
   TerminalSquare,
   Volume2Icon,
@@ -185,6 +186,8 @@ export interface RightPanelTabsProps {
   onAddDevice: () => void;
   /** Absent where subagents are not offered (e.g. non-thread pages). */
   onAddSubagents?: (() => void) | undefined;
+  /** Present only when this thread has an Antigravity swarm to view. */
+  onAddSwarm?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
   browserAvailable: boolean;
@@ -379,6 +382,8 @@ function RightPanelEmptyState(props: {
   onAddDevice: () => void;
   /** Absent where subagents are not offered. */
   onAddSubagents?: (() => void) | undefined;
+  /** Present only when this thread has an Antigravity swarm to view. */
+  onAddSwarm?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
   browserAvailable: boolean;
@@ -466,6 +471,19 @@ function RightPanelEmptyState(props: {
             available: props.subagentsAvailable,
             disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.subagents),
             onClick: props.onAddSubagents,
+          },
+        ]
+      : []),
+    ...(props.onAddSwarm
+      ? [
+          {
+            label: msg("Swarm"),
+            description: msg("Live Antigravity swarm overview, message board, members, and graph."),
+            icon: Network,
+            shortcut: "W",
+            available: true,
+            disabledReason: "",
+            onClick: props.onAddSwarm,
           },
         ]
       : []),
@@ -683,6 +701,8 @@ function surfaceTitle(
       return resolve(msg("Linked items"));
     case "subagents":
       return resolve(msg("Subagents"));
+    case "swarm":
+      return resolve(msg("Swarm"));
     case "issue":
       // A git host numbers its issues; a tracker with keys of its own, such as Linear, names them.
       return /^\d+$/.test(surface.key) ? `#${surface.key}` : surface.key;
@@ -800,6 +820,8 @@ function SurfaceIcon({
           ) : null}
         </>
       );
+    case "swarm":
+      return <Network className="size-3 shrink-0" />;
     case "issue":
       return <IssueSurfaceIcon surface={surface} environmentId={environmentId} />;
     case "thread":
@@ -1441,6 +1463,18 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
           },
         ]
       : []),
+    ...(props.onAddSwarm
+      ? [
+          {
+            label: msg("Swarm"),
+            icon: Network,
+            shortcut: "W",
+            available: true,
+            disabledReason: "",
+            onClick: props.onAddSwarm,
+          },
+        ]
+      : []),
     ...(props.onAddSideChat
       ? [
           {
@@ -2000,6 +2034,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             onAddPullRequests={props.onAddPullRequests}
             onAddDevice={props.onAddDevice}
             onAddSubagents={props.onAddSubagents}
+            onAddSwarm={props.onAddSwarm}
             onAddSideChat={props.onAddSideChat}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}
