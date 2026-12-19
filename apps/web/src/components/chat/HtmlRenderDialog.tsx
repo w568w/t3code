@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   HTML_RENDER_COLUMN_WIDTH,
@@ -14,8 +15,10 @@ import { textDirection } from "~/textDirection";
 import { HtmlRenderDocument } from "../files/BrowserDocumentFrame";
 import { Button } from "../ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
+import { HtmlRenderExportMenu } from "./HtmlRenderExportMenu";
 
 export function HtmlRenderDialog(props: {
+  readonly environmentId?: EnvironmentId | undefined;
   readonly onAskInSideChat?: ((text: string) => boolean) | undefined;
   readonly onCite?: ((text: string) => boolean) | undefined;
   readonly src: string;
@@ -115,6 +118,18 @@ export function HtmlRenderDialog(props: {
               >
                 <PlusIcon />
               </Button>
+              {props.environmentId !== undefined ? (
+                <HtmlRenderExportMenu
+                  environmentId={props.environmentId}
+                  attachmentId={props.htmlRender.attachmentId}
+                  title={title}
+                  width={width / zoom}
+                  variant="overlay"
+                  size="icon-sm"
+                  tooltipSide="top"
+                  menuSide="top"
+                />
+              ) : null}
             </div>
           </div>
         </div>

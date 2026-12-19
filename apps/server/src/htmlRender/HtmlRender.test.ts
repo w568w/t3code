@@ -692,4 +692,97 @@ describe("HtmlRender", () => {
       expect(prepared).toContain(`<img src="data:image/png;base64,${Base64.encode(PNG_BYTES)}">`);
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect("rejects non-html attachments when exporting PNG", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const htmlRender = yield* HtmlRender.HtmlRender;
+      const pngAttachmentId = "thread-export-00000000-0000-4000-8000-000000000001";
+      yield* fileSystem.makeDirectory(config.attachmentsDir, { recursive: true });
+      yield* fileSystem.writeFile(
+        path.join(config.attachmentsDir, `${pngAttachmentId}.png`),
+        PNG_BYTES,
+      );
+
+      const nonHtmlError = yield* htmlRender
+        .exportPng({
+          attachmentId: pngAttachmentId,
+          width: 640,
+          theme: { appearance: "dark", variables: {} },
+        })
+        .pipe(Effect.flip);
+      expect(nonHtmlError._tag).toBe("HtmlRenderFileNotFoundError");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("exports a published HTML render as a 2x PNG and caps tall pages cleanly", (ctx) =>
+    Effect.gen(function* () {
+      const executable = (yield* HostProcess.Environment)[TEST_BROWSER_ENV];
+      if (!executable) return ctx.skip(`Set ${TEST_BROWSER_ENV} to run this test.`);
+      const theme = {
+        appearance: "light" as const,
+        variables: {
+          "--background": "#ffffff",
+          "--foreground": "#111111",
+          "--accent": "#2563eb",
+        },
+      };
+      yield* Effect.gen(function* () {
+        const htmlRender = yield* HtmlRender.HtmlRender;
+        const published = yield* htmlRender.publish({
+          localImages: false,
+          threadId: ThreadId.make("thread-export-png"),
+          title: "Revenue Chart",
+          height: 240,
+          html: "<!doctype html><html><body><div style='height:180px;background:var(--accent)'>Chart</div></body></html>",
+        });
+
+        const exported = yield* htmlRender.exportPng({
+          attachmentId: published.attachmentId,
+          width: 480,
+          theme,
+        });
+
+        expect(exported.capturedHeight).toBeGreaterThanOrEqual(180);
+        expect(exported.contentHeight).toBeGreaterThanOrEqual(exported.capturedHeight);
+
+        const pngBytes = Base64.decode(exported.pngBase64);
+        expect(pngBytes._tag).toBe("Success");
+        if (pngBytes._tag === "Success") {
+          const bytes = pngBytes.success;
+          expect([...bytes.subarray(0, 8)]).toEqual([...PNG_BYTES]);
+          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+          expect(view.getUint32(16, false)).toBe(960);
+        }
+
+        const tall = yield* htmlRender.publish({
+          localImages: false,
+          threadId: ThreadId.make("thread-export-tall"),
+          title: "Tall Report",
+          height: 2000,
+          html: "<!doctype html><html><body><div style='height:12500px;background:linear-gradient(#2563eb,#10b981)'>Tall</div></body></html>",
+        });
+        const tallExport = yield* htmlRender.exportPng({
+          attachmentId: tall.attachmentId,
+          width: 480,
+          theme,
+        });
+        expect(tallExport.contentHeight).toBeGreaterThan(12_000);
+        expect(tallExport.capturedHeight).toBe(12_000);
+        const tallPng = Base64.decode(tallExport.pngBase64);
+        expect(tallPng._tag).toBe("Success");
+        if (tallPng._tag === "Success") {
+          const view = new DataView(
+            tallPng.success.buffer,
+            tallPng.success.byteOffset,
+            tallPng.success.byteLength,
+          );
+          expect(view.getUint32(16, false)).toBe(960);
+          expect(view.getUint32(20, false)).toBe(24_000);
+        }
+      }).pipe(Effect.provide(layerHtmlRender(executable)));
+    }),
+  );
 });

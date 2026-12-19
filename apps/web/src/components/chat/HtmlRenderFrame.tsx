@@ -24,6 +24,7 @@ import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { readRenderHeights, rememberRenderHeight, renderHeightKey } from "./htmlRenderHeights";
 import { HtmlRenderDialog } from "./HtmlRenderDialog";
+import { HtmlRenderExportMenu } from "./HtmlRenderExportMenu";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -51,7 +52,12 @@ function ExpandedHtmlRender(
     setPage({ src: previewSrc(assetUrl.url, true), reconnects });
   }
   return (
-    <HtmlRenderDialog {...dialog} src={page.src} onComplete={() => setCompleteSrc(page.src)} />
+    <HtmlRenderDialog
+      {...dialog}
+      environmentId={environmentId}
+      src={page.src}
+      onComplete={() => setCompleteSrc(page.src)}
+    />
   );
 }
 
@@ -131,7 +137,16 @@ export function HtmlRenderFrame(props: {
             }}
             onFullscreenChange={onFullscreenChange}
           />
-          <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 pointer-coarse:opacity-100">
+          <div className="absolute end-2 top-2 flex gap-1 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/html-render:opacity-100 has-data-popup-open:opacity-100 has-data-[exporting]:opacity-100 pointer-coarse:opacity-100">
+            <HtmlRenderExportMenu
+              environmentId={props.environmentId}
+              attachmentId={attachmentId}
+              title={title}
+              width={width}
+              variant="glass"
+              size="icon-xs"
+              tooltipSide="left"
+            />
             <SharedTooltipTrigger
               render={
                 <Button

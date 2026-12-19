@@ -13,6 +13,7 @@ import {
   htmlRenderThemeFragment,
   injectHtmlRenderBootstrap,
   type HtmlRenderReference,
+  type HtmlRenderTheme,
 } from "@t3tools/shared/htmlRender";
 import {
   T3_CODE_DARK_THEME_COLORS,
@@ -33,7 +34,12 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { openMediaFile } from "../assets/MediaFile.ts";
 import { extractedTextPath, resolveAttachmentRelativePath } from "../attachmentPaths.ts";
-import { createAttachmentId, removeAttachmentFiles } from "../attachmentStore.ts";
+import {
+  createAttachmentId,
+  parseAttachmentFileExtension,
+  removeAttachmentFiles,
+  resolveAttachmentPathById,
+} from "../attachmentStore.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
@@ -221,6 +227,12 @@ export interface HtmlPreview {
   readonly missingImages?: ReadonlyArray<string>;
 }
 
+export interface HtmlRenderExportPng {
+  readonly pngBase64: string;
+  readonly contentHeight: number;
+  readonly capturedHeight: number;
+}
+
 export class HtmlRender extends Context.Service<
   HtmlRender,
   {
@@ -257,6 +269,20 @@ export class HtmlRender extends Context.Service<
       | HtmlRenderFileNotFoundError
       | HtmlRenderFileTooLargeError
       | Exclude<HtmlRenderPrepareError, HtmlRenderImagesNotFoundError>
+      | PreviewBrowser.PreviewBrowserInstallError
+      | PreviewBrowser.PreviewBrowserInstallingError
+      | PreviewBrowser.PreviewBrowserUnsupportedError
+      | PreviewBrowserHost.PreviewBrowserHostError
+      | HeadlessChrome.HtmlRenderBrowserError
+    >;
+    readonly exportPng: (input: {
+      readonly attachmentId: string;
+      readonly width: number;
+      readonly theme: HtmlRenderTheme;
+    }) => Effect.Effect<
+      HtmlRenderExportPng,
+      | HtmlRenderFileNotFoundError
+      | HtmlRenderFileError
       | PreviewBrowser.PreviewBrowserInstallError
       | PreviewBrowser.PreviewBrowserInstallingError
       | PreviewBrowser.PreviewBrowserUnsupportedError
@@ -545,6 +571,10 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (
 
 const MIN_PREVIEW_WIDTH = 240;
 const MAX_PREVIEW_WIDTH = 1_600;
+const EXPORT_DEVICE_SCALE_FACTOR = 2;
+// headlessChrome runs with --disable-gpu (software rasterizer), so 2x × 12,000 CSS px (24,000 device px)
+// avoids GPU texture caps while keeping exported PNG memory and WebSocket payloads bounded.
+const MAX_EXPORT_CAPTURE_HEIGHT = 12_000;
 const MAX_CONCURRENT_BROWSERS = 2;
 const MEASURE_TIMEOUT = "6 seconds";
 
@@ -844,7 +874,55 @@ const make = Effect.gen(function* () {
     } satisfies HtmlPreview;
   });
 
-  return HtmlRender.of({ prepare, publish, preview });
+  const exportPng = Effect.fn("HtmlRender.exportPng")(function* (input: {
+    readonly attachmentId: string;
+    readonly width: number;
+    readonly theme: HtmlRenderTheme;
+  }) {
+    const attachmentPath =
+      parseAttachmentFileExtension(input.attachmentId) === "html"
+        ? resolveAttachmentPathById({
+            attachmentsDir: config.attachmentsDir,
+            attachmentId: input.attachmentId,
+          })
+        : null;
+    if (attachmentPath === null) {
+      return yield* new HtmlRenderFileNotFoundError({
+        path: input.attachmentId,
+        cause: "Not an existing HTML render attachment",
+      });
+    }
+    const html = yield* fileSystem
+      .readFileString(attachmentPath)
+      .pipe(
+        Effect.mapError((cause) =>
+          cause.reason._tag === "NotFound"
+            ? new HtmlRenderFileNotFoundError({ path: input.attachmentId, cause })
+            : new HtmlRenderFileError({ path: attachmentPath, cause }),
+        ),
+      );
+    const width = Math.min(MAX_PREVIEW_WIDTH, Math.max(MIN_PREVIEW_WIDTH, Math.round(input.width)));
+    const executable = yield* previewBrowser.executable;
+    const screenshot = yield* launching(executable, (noSandbox) =>
+      HeadlessChrome.captureHtmlScreenshot({
+        executable,
+        noSandbox,
+        html,
+        width,
+        urlFragment: htmlRenderThemeFragment(input.theme),
+        appearance: input.theme.appearance,
+        deviceScaleFactor: EXPORT_DEVICE_SCALE_FACTOR,
+        maxCaptureHeight: MAX_EXPORT_CAPTURE_HEIGHT,
+      }).pipe(Effect.provideContext(services)),
+    );
+    return {
+      pngBase64: screenshot.png,
+      contentHeight: screenshot.contentHeight,
+      capturedHeight: screenshot.capturedHeight,
+    } satisfies HtmlRenderExportPng;
+  });
+
+  return HtmlRender.of({ prepare, publish, preview, exportPng });
 });
 
 export const layer = Layer.effect(HtmlRender, make);

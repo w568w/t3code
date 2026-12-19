@@ -6,6 +6,7 @@ import type {
 } from "@t3tools/contracts/assets";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProjectCloneSnapshot } from "@t3tools/contracts/projectClone";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { mediaMimeTypeFromExtension } from "@t3tools/shared/mediaPreview";
 import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 import {
@@ -29,7 +30,11 @@ import type { ProjectFaviconCache, ProjectFaviconTarget } from "../projectFavico
 import * as AssetUrlMinter from "./assetUrlMinter.ts";
 import { resolveAssetUrl } from "./assetUrlMinter.ts";
 import * as ProjectFaviconUrls from "./projectFaviconUrls.ts";
-import { createEnvironmentQueryAtomFamily, createRuntimeCommand } from "./runtime.ts";
+import {
+  createEnvironmentQueryAtomFamily,
+  createEnvironmentRpcCommand,
+  createRuntimeCommand,
+} from "./runtime.ts";
 
 const ASSET_URL_REFRESH_INTERVAL_MS = 30 * 60_000;
 const ASSET_URL_IDLE_TTL_MS = 60 * 60_000;
@@ -341,8 +346,14 @@ export function createAssetEnvironmentAtoms<R, E>(
     );
   });
 
+  const exportHtmlRenderPng = createEnvironmentRpcCommand(runtime, {
+    label: "environment-command:assets:export-html-render-png",
+    tag: WS_METHODS.assetsExportHtmlRenderPng,
+  });
+
   return {
     createUrl,
+    exportHtmlRenderPng,
     createUrls: (target: {
       readonly environmentId: EnvironmentId;
       readonly resources: ReadonlyArray<AssetResource>;
