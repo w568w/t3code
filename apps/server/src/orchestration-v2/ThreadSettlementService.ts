@@ -77,6 +77,7 @@ function latestMillis(values: ReadonlyArray<number | null>): number | null {
 function threadActivityAtMs(thread: ProjectionStore.ProjectionSettlementCandidate): number {
   return (
     latestMillis([
+      toMillis(thread.unsettledAt),
       toMillis(thread.latestUserMessageAt),
       toMillis(thread.latestRunRequestedAt),
       toMillis(thread.latestRunStartedAt),
@@ -175,34 +176,12 @@ function needsPullRequestLookup(thread: ProjectionStore.ProjectionSettlementCand
 }
 
 /** Absolute age bounds clock skew in both directions and expires stale pre-adoption data. */
-export function threadHasQueuedTurnStart(
-  thread: Pick<
-    OrchestrationV2ThreadShell,
-    | "latestUserMessageAt"
-    | "latestRunRequestedAt"
-    | "latestRunStartedAt"
-    | "latestRunCompletedAt"
-    | "latestRunId"
-    | "status"
-  >,
-  nowMs: number,
-): boolean {
-  const messageAtMs = toMillis(thread.latestUserMessageAt);
-  if (messageAtMs === null || thread.status === "failed") return false;
-  const age = nowMs - messageAtMs;
-  if (Number.isNaN(age) || Math.abs(age) > Orchestrator.QUEUED_TURN_START_GRACE_MS) return false;
-  if (thread.latestRunId === null) return true;
-  return [
-    toMillis(thread.latestRunRequestedAt),
-    toMillis(thread.latestRunStartedAt),
-    toMillis(thread.latestRunCompletedAt),
-  ].every((value) => value === null || value < messageAtMs);
-}
+export const threadHasQueuedTurnStart = Orchestrator.threadHasQueuedTurnStart;
 
 function pullRequestSettles(
   thread: Pick<
     ProjectionStore.ProjectionSettlementCandidate,
-    "createdAt" | "latestResumingMessageAt" | "settledOverride" | "snoozedAt"
+    "createdAt" | "latestResumingMessageAt" | "settledOverride" | "snoozedAt" | "unsettledAt"
   >,
   pullRequest: SettlementPullRequest,
   autoSettleOnMerge: boolean,
@@ -215,6 +194,7 @@ function pullRequestSettles(
   const userAnchorMs = latestMillis([
     toMillis(thread.createdAt),
     toMillis(thread.latestResumingMessageAt),
+    toMillis(thread.unsettledAt),
     thread.settledOverride === "active" ? toMillis(thread.snoozedAt) : null,
   ]);
   if (userAnchorMs === null) return false;

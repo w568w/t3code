@@ -1,11 +1,13 @@
 import type { AnyRouter } from "@tanstack/react-router";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import { getMessages } from "gt-react";
 import { expect, it, vi } from "vite-plus/test";
 
 import { fakeTimers, stubGlobal } from "../../test/render";
+import { selectActiveRightPanelSurface, useRightPanelStore } from "../rightPanelStore";
 import { RELEASED_COMPLETION_GRACE_MS } from "./ThreadNotificationCoordinator.logic";
 
 const state = vi.hoisted(() => ({
@@ -552,4 +554,169 @@ it("notifies like the sidebar when the filtered project has not loaded", async (
   );
   await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(1));
   expect(TestNotification.sent.map(({ title }) => title)).toEqual(["Thread completed"]);
+});
+
+it("notifies for side-chat completion and failure, suppresses when active in right panel, and routes clicks to parent", async () => {
+  await using app = setup();
+  state.mode = "notifications-and-sound";
+  state.inApp = true;
+  useRightPanelStore.setState({ byThreadKey: {} });
+  const envId = EnvironmentId.make("one");
+  const parentId = ThreadId.make("parent");
+  const sideId = ThreadId.make("side-1");
+  const makePair = (
+    sideOverrides: Partial<typeof thread> = {},
+    parentOverrides: Record<string, unknown> = {},
+  ) => ({
+    status: "live",
+    snapshot: Option.some({
+      threads: [
+        {
+          ...toV2ThreadShell({
+            ...thread,
+            id: parentId,
+            title: "Parent",
+            latestTurn: {
+              turnId: "parent-turn",
+              state: "completed",
+              completedAt: "2026-09-13T06:59:00.000Z",
+            },
+          }),
+          ...parentOverrides,
+        },
+        {
+          ...toV2ThreadShell({
+            ...thread,
+            id: sideId,
+            title: "Side question",
+            ...sideOverrides,
+          }),
+          lineage: {
+            rootThreadId: parentId,
+            parentThreadId: parentId,
+            relationshipToParent: "fork" as const,
+            sideChat: true,
+          },
+        },
+      ],
+    }),
+  });
+
+  state.shells.set("one", makePair());
+  app.start();
+
+  // Approvals on side chats do not emit a duplicate notification (parent handles them).
+  state.shells.set("one", makePair({ hasPendingApprovals: true }));
+  expect(TestNotification.sent).toEqual([]);
+  expect(state.toast).not.toHaveBeenCalled();
+
+  // Desktop completion notification routes click to parent with side chat opened in right panel.
+  state.shells.set(
+    "one",
+    makePair({
+      latestTurn: {
+        turnId: "side-turn-1",
+        state: "completed",
+        completedAt: "2026-09-13T07:01:00.000Z",
+      },
+    }),
+  );
+  await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(1));
+  expect(TestNotification.sent[0]?.title).toBe("Side chat answered");
+  TestNotification.sent[0]!.dispatchEvent(new Event("click"));
+  expect(state.navigate).toHaveBeenCalledWith({
+    to: "/$environmentId/$threadId",
+    params: { environmentId: envId, threadId: parentId },
+  });
+  expect(
+    selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, {
+      environmentId: envId,
+      threadId: parentId,
+    }),
+  ).toMatchObject({ kind: "thread", threadId: sideId });
+
+  // While the user is focused on the parent with that side chat active in right panel, suppress sound & toast.
+  focused = true;
+  app.openThread(envId, parentId);
+  const soundsBefore = state.sound.mock.calls.length;
+  state.shells.set(
+    "one",
+    makePair({ latestTurn: { turnId: "side-turn-2", state: "running", completedAt: null } }),
+  );
+  state.shells.set(
+    "one",
+    makePair({
+      latestTurn: {
+        turnId: "side-turn-2",
+        state: "completed",
+        completedAt: "2026-09-13T07:02:00.000Z",
+      },
+    }),
+  );
+  await getMessages();
+  expect(state.toast).not.toHaveBeenCalled();
+  expect(state.sound.mock.calls.length).toBe(soundsBefore);
+  expect(TestNotification.sent).toHaveLength(1);
+
+  // When parent is snoozed, completion is suppressed while side-chat failure still notifies.
+  focused = false;
+  const snoozedParent = {
+    snoozedAt: DateTime.makeUnsafe("2026-09-13T07:02:30.000Z"),
+    snoozedUntil: DateTime.makeUnsafe("2099-09-13T08:00:00.000Z"),
+  };
+  state.shells.set(
+    "one",
+    makePair(
+      { latestTurn: { turnId: "side-turn-3", state: "running", completedAt: null } },
+      snoozedParent,
+    ),
+  );
+  state.shells.set(
+    "one",
+    makePair(
+      {
+        latestTurn: {
+          turnId: "side-turn-3",
+          state: "completed",
+          completedAt: "2026-09-13T07:03:00.000Z",
+        },
+      },
+      snoozedParent,
+    ),
+  );
+  await getMessages();
+  expect(TestNotification.sent).toHaveLength(1);
+
+  state.shells.set(
+    "one",
+    makePair(
+      {
+        latestTurn: {
+          turnId: "side-turn-4",
+          state: "error",
+          completedAt: "2026-09-13T07:04:00.000Z",
+        },
+      },
+      snoozedParent,
+    ),
+  );
+  await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(2));
+  expect(TestNotification.sent[1]?.title).toBe("Side chat failed");
+
+  // Archiving the parent closes the side chat's pending desktop notification and clears its badge.
+  state.shells.set(
+    "one",
+    makePair(
+      {
+        latestTurn: {
+          turnId: "side-turn-4",
+          state: "error",
+          completedAt: "2026-09-13T07:04:00.000Z",
+        },
+      },
+      { ...snoozedParent, archivedAt: DateTime.makeUnsafe("2026-09-13T07:05:00.000Z") },
+    ),
+  );
+  expect(TestNotification.sent[1]!.close).toHaveBeenCalled();
+  expect(state.badge).toHaveBeenLastCalledWith(0);
 });

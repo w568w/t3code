@@ -1367,3 +1367,186 @@ describe("runningSubagentCount", () => {
     registry.dispose();
   });
 });
+
+describe("sideChatActivity", () => {
+  it("tracks running, idle-waiting, and unseen completed side chats with quiet-shell updates and precedence", () => {
+    const { registry, snapshotAtom, threads } = makeHarness();
+    const t0 = DateTime.makeUnsafe("2026-09-13T07:00:00.000Z");
+    const t1 = DateTime.makeUnsafe("2026-09-13T07:01:00.000Z");
+    const t2 = DateTime.makeUnsafe("2026-09-13T07:02:00.000Z");
+    const parent: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      status: "completed",
+      activityRunStatus: null,
+      latestRunId: RunId.make("parent-run"),
+      latestRunCompletedAt: t0,
+      lastVisitedAt: t1,
+    };
+    const makeSideChat = (
+      id: string,
+      overrides: Partial<OrchestrationV2ThreadShell> = {},
+    ): OrchestrationV2ThreadShell => ({
+      ...parent,
+      id: ThreadId.make(id),
+      lineage: {
+        ...parent.lineage,
+        parentThreadId: parent.id,
+        relationshipToParent: "fork",
+        sideChat: true,
+      },
+      ...overrides,
+    });
+    const parentRef = { environmentId, threadId: parent.id };
+    const liveParentAtom = threads.threadShellAtom(parentRef);
+    const quietParentAtom = threads.quietThreadShellAtom(parentRef);
+    const navAtom = threads.navigationThreadShellsAtom;
+    const disposeLive = registry.mount(liveParentAtom);
+    const disposeQuiet = registry.mount(quietParentAtom);
+    const disposeNav = registry.mount(navAtom);
+
+    try {
+      const runningSide = makeSideChat("side-running", {
+        status: "running",
+        activityRunStatus: "running",
+        activeRunId: RunId.make("side-run-1"),
+        latestRunId: RunId.make("side-run-1"),
+        latestRunStartedAt: t1,
+        latestRunCompletedAt: null,
+        activityRunStartedAt: t1,
+      });
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [parent, runningSide],
+      });
+
+      const workingParent = registry.get(quietParentAtom)!;
+      expect(workingParent.sideChatActivity).toEqual({
+        running: 1,
+        unseen: 0,
+        startedAt: "2026-09-13T07:01:00.000Z",
+        onlyWorking: true,
+      });
+      expect(isThreadWorking(workingParent)).toBe(true);
+      expect(resolveThreadListStatus(workingParent)).toBe("working");
+      expect(registry.get(navAtom)[0]?.sideChatActivity?.onlyWorking).toBe(true);
+
+      // An unrelated thread update preserves parent shell identity.
+      const other: OrchestrationV2ThreadShell = {
+        ...v2ThreadShell,
+        id: ThreadId.make("other-thread"),
+      };
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [parent, runningSide, other],
+      });
+      expect(registry.get(liveParentAtom)).toBe(workingParent);
+
+      // A side chat waiting in idle on an awaited background task is still counted as running
+      // and keeps its earlier start timestamp even alongside a newer running side chat.
+      const idleWaitingSide = makeSideChat("side-running", {
+        status: "completed",
+        activityRunStatus: null,
+        activeRunId: null,
+        latestRunId: RunId.make("side-run-1"),
+        latestRunStartedAt: t1,
+        latestRunCompletedAt: t2,
+        pendingBackgroundTasks: [{ taskId: "cmd-1", kind: "command", awaited: true }],
+      });
+      const newerRunningSide = makeSideChat("side-running-2", {
+        status: "running",
+        activityRunStatus: "running",
+        activeRunId: RunId.make("side-run-2"),
+        latestRunId: RunId.make("side-run-2"),
+        latestRunStartedAt: t2,
+        latestRunCompletedAt: null,
+        activityRunStartedAt: t2,
+      });
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [parent, idleWaitingSide, newerRunningSide],
+      });
+      expect(registry.get(quietParentAtom)?.sideChatActivity).toEqual({
+        running: 2,
+        unseen: 0,
+        startedAt: "2026-09-13T07:01:00.000Z",
+        onlyWorking: true,
+      });
+
+      // Completing unvisited marks unseen = 1 and exits onlyWorking; failed side chat does not.
+      const doneUnseen = makeSideChat("side-done", {
+        status: "completed",
+        activityRunStatus: null,
+        activeRunId: null,
+        latestRunId: RunId.make("side-done-run"),
+        latestRunCompletedAt: t2,
+        lastVisitedAt: t1,
+      });
+      const failedUnseen = makeSideChat("side-failed", {
+        status: "failed",
+        activityRunStatus: null,
+        activeRunId: null,
+        latestRunId: RunId.make("side-failed-run"),
+        latestRunCompletedAt: t2,
+        lastVisitedAt: t1,
+      });
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [parent, doneUnseen, failedUnseen],
+      });
+      const afterDone = registry.get(quietParentAtom)!;
+      expect(afterDone.sideChatActivity).toEqual({
+        running: 0,
+        unseen: 1,
+        startedAt: null,
+        onlyWorking: false,
+      });
+      expect(isThreadWorking(afterDone)).toBe(false);
+      expect(resolveThreadListStatus(afterDone)).toBe("ready");
+
+      // Parent with an unseen failure stays out of Working, while a seen failure allows onlyWorking.
+      const unseenFailedParent: OrchestrationV2ThreadShell = {
+        ...parent,
+        status: "failed",
+        latestRunCompletedAt: t2,
+        lastVisitedAt: t1,
+      };
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [unseenFailedParent, runningSide],
+      });
+      expect(registry.get(quietParentAtom)?.sideChatActivity?.onlyWorking).toBe(false);
+      expect(isThreadWorking(registry.get(quietParentAtom)!)).toBe(false);
+      expect(resolveThreadListStatus(registry.get(quietParentAtom)!)).toBe("failed");
+
+      const seenFailedParent: OrchestrationV2ThreadShell = {
+        ...unseenFailedParent,
+        lastVisitedAt: DateTime.makeUnsafe("2026-09-13T07:03:00.000Z"),
+      };
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [seenFailedParent, runningSide],
+      });
+      expect(registry.get(quietParentAtom)?.sideChatActivity?.onlyWorking).toBe(true);
+      expect(isThreadWorking(registry.get(quietParentAtom)!)).toBe(true);
+      expect(resolveThreadListStatus(registry.get(quietParentAtom)!)).toBe("working");
+
+      // Actionable plan keeps parent out of Working even when a side chat runs.
+      const planParent: OrchestrationV2ThreadShell = {
+        ...parent,
+        interactionMode: "plan",
+        hasActionableProposedPlan: true,
+      };
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [planParent, runningSide],
+      });
+      expect(registry.get(quietParentAtom)?.sideChatActivity?.onlyWorking).toBe(false);
+      expect(isThreadWorking(registry.get(quietParentAtom)!)).toBe(false);
+    } finally {
+      disposeNav();
+      disposeQuiet();
+      disposeLive();
+      registry.dispose();
+    }
+  });
+});

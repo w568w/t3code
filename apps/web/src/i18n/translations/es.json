@@ -12741,5 +12741,8 @@
   "c92bbabf1eecd3d7": "Solicitudes de acceso a T3 Connect",
   "af82430ae1f4707a": "Recibe una notificación cuando una máquina solicite unirse. Si descartas la notificación o rechazas la solicitud, se silenciarán las notificaciones durante 24 horas.",
   "01a419e11bbdf6df": "Añadir máquina",
-  "db97f5806fa2df30": "Nombre declarado"
+  "db97f5806fa2df30": "Nombre declarado",
+  "94707a3440f7c86c": "Chat paralelo",
+  "0233fed8b82c646e": "Chat paralelo respondido",
+  "e27355fc61295f9c": "Error en el chat paralelo"
 }

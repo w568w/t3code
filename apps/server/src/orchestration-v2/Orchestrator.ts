@@ -945,6 +945,31 @@ function delegatedTasksStopEffect(command: {
 const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+
+/** Absolute age bounds clock skew in both directions and expires stale pre-adoption data. */
+export function threadHasQueuedTurnStart(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    | "latestUserMessageAt"
+    | "latestRunRequestedAt"
+    | "latestRunStartedAt"
+    | "latestRunCompletedAt"
+    | "latestRunId"
+    | "status"
+  >,
+  nowMs: number,
+): boolean {
+  if (thread.latestUserMessageAt == null || thread.status === "failed") return false;
+  const messageAtMs = DateTime.toEpochMillis(thread.latestUserMessageAt);
+  const age = nowMs - messageAtMs;
+  if (Number.isNaN(age) || Math.abs(age) > QUEUED_TURN_START_GRACE_MS) return false;
+  if (thread.latestRunId === null) return true;
+  return [
+    thread.latestRunRequestedAt,
+    thread.latestRunStartedAt,
+    thread.latestRunCompletedAt,
+  ].every((value) => value == null || DateTime.toEpochMillis(value) < messageAtMs);
+}
 const RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE =
   "T3 Code could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.";
 
@@ -1050,6 +1075,32 @@ function mayStartSubagentFollowup(
     command.createdBy === "user" ||
     command.creationSource === "mcp" ||
     command.usageLimitContinuationOfRunId !== undefined
+  );
+}
+
+function isUserSideChatUnsettleMessage(
+  command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+): boolean {
+  return (
+    command.createdBy === "user" &&
+    command.creationSource !== "mcp" &&
+    command.notification === undefined &&
+    command.delegatedCompletion === undefined &&
+    command.scheduledTaskId === undefined &&
+    command.idleCompaction === undefined &&
+    command.steerFollowUpOfRunId === undefined &&
+    command.restartContinuationOfRunId === undefined &&
+    command.usageLimitContinuationOfRunId === undefined
+  );
+}
+
+function isUserSideChatRuntimeRequestRespond(
+  command: Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
+): boolean {
+  return (
+    command.createdBy === "user" &&
+    command.creationSource !== "mcp" &&
+    command.decision !== "cancel"
   );
 }
 
@@ -17846,6 +17897,54 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const sideChatParentThreadId = Effect.fn("Orchestrator.sideChatParentThreadId")(function* (
+    childThreadId: ThreadId,
+  ) {
+    const childThread = yield* findThread(childThreadId);
+    return childThread !== null &&
+      childThread.lineage.sideChat === true &&
+      childThread.lineage.parentThreadId !== null
+      ? childThread.lineage.parentThreadId
+      : undefined;
+  });
+
+  const unsettleSideChatParentIfSettled = Effect.fn("Orchestrator.unsettleSideChatParentIfSettled")(
+    function* (
+      sideChatThreadId: ThreadId,
+      command: DispatchCommand,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const parentThreadId = yield* sideChatParentThreadId(sideChatThreadId);
+      if (parentThreadId === undefined) return;
+      const parent = yield* findThread(parentThreadId);
+      if (
+        parent === null ||
+        parent.deletedAt !== null ||
+        parent.archivedAt !== null ||
+        parent.settledOverride !== "settled"
+      ) {
+        return;
+      }
+      const now = yield* DateTime.now;
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.unsettled",
+        threadId: parent.id,
+        providerInstanceId: parent.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...parent,
+          settledOverride: null,
+          settledAt: null,
+          unsettledAt: now,
+          updatedAt: now,
+        },
+      });
+    },
+  );
+
   const getRestartContinuation = (run: OrchestrationV2Run) =>
     effectOutbox.get(`effect:restart-continuation:${run.id}`);
 
@@ -19226,6 +19325,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} has a queued run that may still start.`,
           });
         }
+        if (cascadeIds.length > 0) {
+          const sideChatShells = yield* projectionStore
+            .getShellSnapshot({ location: "active", threadIds: cascadeIds })
+            .pipe(mapDispatchError(command));
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const activeSideChat = sideChatShells.threads.find(
+            (candidate) =>
+              candidate.archivedAt === null &&
+              (candidate.status === "queued" ||
+                candidate.activityRunStatus != null ||
+                candidate.pendingRuntimeRequest !== null ||
+                backgroundWorkHoldsCompletion(candidate.pendingBackgroundTasks ?? []) ||
+                threadHasQueuedTurnStart(candidate, nowMs)),
+          );
+          if (activeSideChat !== undefined) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `Thread ${command.threadId} has an active side chat (${activeSideChat.id}).`,
+            });
+          }
+        }
         yield* dispatchThreadMutation(
           {
             type: "thread.settle",
@@ -19451,6 +19572,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 context: { version: 1 as const, records: [], guest: guestSend.guest },
               };
         cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
+        if (isUserSideChatUnsettleMessage(command)) {
+          yield* unsettleSideChatParentIfSettled(command.threadId, command, events);
+        }
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
         break;
       }
@@ -19471,6 +19595,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "runtime-request.respond":
         yield* dispatchRuntimeRequestRespond(command, events, effects);
+        if (isUserSideChatRuntimeRequestRespond(command)) {
+          yield* unsettleSideChatParentIfSettled(command.threadId, command, events);
+        }
         break;
       case "thread.user-input.dismiss":
         yield* dispatchThreadUserInputDismiss(command, events, effects);
@@ -20231,14 +20358,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   };
 
-  // Follow-up intake and Stop serialize on the parent before taking the child lock.
-  const withSubagentParentLock = <A, E, R>(threadId: ThreadId, dispatch: Effect.Effect<A, E, R>) =>
-    appOwnedSubagentParentThreadId(threadId).pipe(
+  // Parent-before-child lock helper shared by subagent follow-ups and side-chat parent unsettle.
+  const withParentLock = <A, E, R, EParent>(
+    resolveParent: (threadId: ThreadId) => Effect.Effect<ThreadId | undefined, EParent>,
+    threadId: ThreadId,
+    dispatch: Effect.Effect<A, E, R>,
+  ) =>
+    resolveParent(threadId).pipe(
       Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
       Effect.flatMap((parentThreadId) =>
         parentThreadId === undefined ? dispatch : threadDispatch.withLock(parentThreadId, dispatch),
       ),
     );
+  const withSubagentParentLock = <A, E, R>(threadId: ThreadId, dispatch: Effect.Effect<A, E, R>) =>
+    withParentLock(appOwnedSubagentParentThreadId, threadId, dispatch);
 
   // dispatchCommandWithReceipt owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
@@ -20289,7 +20422,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       command.type === "thread.delete" ||
       command.type === "thread.archive" ||
-      command.type === "thread.unarchive"
+      command.type === "thread.unarchive" ||
+      command.type === "thread.auto-settle"
     ) {
       const cascade = threadDispatch.withLock(
         command.threadId,
@@ -20314,16 +20448,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // place ahead of later messages to the same thread.
     const message =
       command.type === "thread.metadata.update" ? metadataUpdateContinuation(command) : command;
-    if (message?.type === "message.dispatch")
-      return yield* messageIntake.withLock(
-        message.threadId,
-        mayStartSubagentFollowup(message)
-          ? withSubagentParentLock(message.threadId, dispatch)
-          : dispatch,
-      );
-    // Answering a message-mode question can also start a follow-up.
+    if (message?.type === "message.dispatch") {
+      let locked = dispatch;
+      if (command.type === "message.dispatch" && isUserSideChatUnsettleMessage(command)) {
+        locked = withParentLock(sideChatParentThreadId, command.threadId, locked);
+      }
+      if (mayStartSubagentFollowup(message)) {
+        locked = withSubagentParentLock(message.threadId, locked);
+      }
+      return yield* messageIntake.withLock(message.threadId, locked);
+    }
+    // Answering a message-mode question can also start a follow-up, and user responses in a
+    // side chat can atomically unsettle its parent.
+    const respondLocked =
+      command.type === "runtime-request.respond" && isUserSideChatRuntimeRequestRespond(command)
+        ? withParentLock(sideChatParentThreadId, command.threadId, dispatch)
+        : dispatch;
     return yield* command.type === "runtime-request.respond"
-      ? withSubagentParentLock(command.threadId, dispatch)
+      ? withSubagentParentLock(command.threadId, respondLocked)
       : dispatch;
   });
 

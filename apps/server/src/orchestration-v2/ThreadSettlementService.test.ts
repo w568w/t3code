@@ -391,6 +391,32 @@ describe("resolveAutoSettlementAt", () => {
       }),
     ).toEqual(shell().createdAt);
   });
+
+  it("uses unsettledAt as both inactivity and pull-request merge anchor", () => {
+    const reopened = shell({
+      latestUserMessageAt: at(-10 * DAY_MS),
+      latestRunCompletedAt: at(-10 * DAY_MS),
+      unsettledAt: at(-1_000),
+    });
+    expect(
+      ThreadSettlementService.resolveAutoSettlementAt({
+        thread: reopened,
+        pullRequest: null,
+        nowMs: NOW_MS,
+        autoSettleAfterDays: 3,
+        autoSettleOnMerge: true,
+      }),
+    ).toBeNull();
+    expect(
+      ThreadSettlementService.resolveAutoSettlementAt({
+        thread: reopened,
+        pullRequest: { state: "merged", mergedAt: DateTime.formatIso(at(-5 * DAY_MS)) },
+        nowMs: NOW_MS,
+        autoSettleAfterDays: null,
+        autoSettleOnMerge: true,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("isSnoozed", () => {
