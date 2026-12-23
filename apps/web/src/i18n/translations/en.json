@@ -12840,5 +12840,8 @@
   "d5bca7e6f5971a0d": [["count", "plural", { "=1": "Moved,", "other": ["Moved ", ["count"], ","] }]],
   "7c25781fb54f6d63": [["count", "plural", { "=1": "Removed,", "other": ["Removed ", ["count"], ","] }]],
   "40bd74cc95beb06e": "Could not remove the thread from the captain",
-  "5aabe752b834d77e": "Could not move the thread to the captain"
+  "5aabe752b834d77e": "Could not move the thread to the captain",
+  "94707a3440f7c86c": "Side chat",
+  "0233fed8b82c646e": "Side chat answered",
+  "e27355fc61295f9c": "Side chat failed"
 }

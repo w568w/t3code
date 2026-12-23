@@ -21,11 +21,15 @@ type WorkingThreadInput = Pick<
   | "runtime"
   | "remoteWorking"
   | "hasWorkingSideChat"
+  | "sideChatActivity"
 >;
 
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
   if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
-  return threadIsWorking(thread, thread.hasWorkingSideChat === true);
+  return threadIsWorking(
+    thread,
+    thread.hasWorkingSideChat === true || thread.sideChatActivity?.onlyWorking === true,
+  );
 }
 
 /**

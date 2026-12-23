@@ -206,6 +206,14 @@ function threadRunStatusIsActive(status: ThreadRuntimeSummary["status"]): boolea
   );
 }
 
+export interface SideChatActivitySummary {
+  readonly running: number;
+  readonly unseen: number;
+  readonly startedAt: string | null;
+  /** Parent's Working shelf membership and working status are driven solely by active side chats. */
+  readonly onlyWorking: boolean;
+}
+
 export interface EnvironmentThreadShell {
   readonly environmentId: EnvironmentId;
   /** Set only while `threadFollowsConnection`, so a phase change leaves idle rows as they are. */
@@ -216,6 +224,8 @@ export interface EnvironmentThreadShell {
   readonly hasWorkingSideChat?: boolean | undefined;
   /** The thread that delegated this one moved away, so lists and search show it on its own. */
   readonly parentMoved?: boolean | undefined;
+  /** Summary of direct side chats that are running or have unseen completions. */
+  readonly sideChatActivity?: SideChatActivitySummary | undefined;
   readonly id: ThreadId;
   readonly projectId: ProjectId;
   readonly title: string;
