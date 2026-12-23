@@ -53,6 +53,7 @@ import {
   ClockIcon,
   FolderGit2Icon,
   GitBranchIcon,
+  MessagesSquareIcon,
   PinIcon,
   PinOffIcon,
   SquarePenIcon,
@@ -786,6 +787,8 @@ export function resolveThreadStatusPresentation(
     readonly status: ThreadListStatus;
     /** The thread works on an active goal. */
     readonly goal: boolean;
+    /** Working status is driven solely by active side chats while the main thread is idle. */
+    readonly sideChatWorking?: boolean | undefined;
     readonly woke: boolean;
     readonly unread: boolean;
   },
@@ -795,9 +798,11 @@ export function resolveThreadStatusPresentation(
         label:
           input.status === "preparing"
             ? gt`Setting up`
-            : input.goal
-              ? gt({ context: "thread status: working on a goal" })`Goal`
-              : gt({ context: "thread status" })`Working`,
+            : input.sideChatWorking
+              ? gt({ context: "thread status: a side chat is working" })`Side chat`
+              : input.goal
+                ? gt({ context: "thread status: working on a goal" })`Goal`
+                : gt({ context: "thread status" })`Working`,
         icon: "working" as const,
         className: "text-info-foreground",
       }
@@ -891,6 +896,7 @@ export function resolveSidebarThreadStatus(
       : resolveThreadStatusPresentation(gt, {
           status,
           goal: thread.goal?.status === "active",
+          sideChatWorking: thread.sideChatActivity?.onlyWorking === true,
           woke: isWoke,
           unread: isUnread,
         });
@@ -904,12 +910,17 @@ export function ThreadTopStatusLabel(props: {
     readonly className: string;
   };
   status: ThreadListStatus;
-  thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime">;
+  thread: Pick<
+    SidebarThreadSummary,
+    "environmentId" | "latestRun" | "runtime" | "sideChatActivity"
+  >;
 }) {
   const { topStatus, status, thread } = props;
   const durationStart =
     status === "preparing" || status === "working"
-      ? resolveWorkingStartedAt(thread)
+      ? thread.sideChatActivity?.onlyWorking
+        ? (thread.sideChatActivity.startedAt ?? null)
+        : resolveWorkingStartedAt(thread)
       : status === "waiting"
         ? (thread.latestRun?.completedAt ?? null)
         : null;
@@ -1184,7 +1195,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   } = resolveSidebarThreadStatus(thread, lastVisitedAt, props.wokeAt, gt);
   const shouldRecede = shouldRecedeThreadListRow({
     status,
-    isUnread,
+    isUnread: isUnread || (thread.sideChatActivity?.unseen ?? 0) > 0,
     isWoke,
     isActive: props.isActive,
     isSelected,
@@ -1720,6 +1731,47 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {runningSubagents}
       </SharedTooltipTrigger>
     ) : null;
+  const runningSideChats = thread.sideChatActivity?.running ?? 0;
+  const unseenSideChats = thread.sideChatActivity?.unseen ?? 0;
+  const sideChatsLabel = [
+    runningSideChats > 0 ? gt`Side chats · ${{ runningSideChats }} running` : null,
+    unseenSideChats > 0
+      ? runningSideChats > 0
+        ? `${gt({ context: "thread status" })`Done`} (${unseenSideChats})`
+        : `${gt`Side chats`} · ${gt({ context: "thread status" })`Done`} (${unseenSideChats})`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const sideChatsBadge =
+    runningSideChats > 0 || unseenSideChats > 0 ? (
+      <SharedTooltipTrigger
+        render={
+          <span
+            role="img"
+            aria-label={sideChatsLabel}
+            className={cn(
+              "inline-flex shrink-0 items-center gap-1 text-xs tabular-nums",
+              runningSideChats === 0 ? "text-success-foreground" : "text-secondary-label",
+            )}
+          />
+        }
+        side="top"
+        label={sideChatsLabel}
+      >
+        <MessagesSquareIcon
+          aria-hidden
+          className={cn(
+            "size-3.5 shrink-0",
+            runningSideChats === 0 ? "text-success-foreground" : "text-icon-muted",
+          )}
+        />
+        {runningSideChats > 0 ? runningSideChats : unseenSideChats}
+        {runningSideChats > 0 && unseenSideChats > 0 ? (
+          <span aria-hidden className="size-1.5 rounded-full bg-success-foreground" />
+        ) : null}
+      </SharedTooltipTrigger>
+    ) : null;
   // The status takes the time's place, wherever the layout puts the time.
   const statusNode = pendingSync ? (
     <PendingSyncLabel />
@@ -1777,7 +1829,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       case "terminals":
         return runningTerminalIds.length > 0 ? terminalStatusIcon : null;
       case "subagents":
-        return subagentsBadge;
+        return subagentsBadge && sideChatsBadge ? (
+          <>
+            {subagentsBadge}
+            {sideChatsBadge}
+          </>
+        ) : (
+          (subagentsBadge ?? sideChatsBadge)
+        );
       case "pullRequest":
         return prBadge;
       case "issues":
@@ -2093,6 +2152,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
             {multiline || !shows("issues") ? null : issueBadge}
+            {multiline || !shows("subagents") ? null : sideChatsBadge}
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
                 <T>Regenerating title</T>

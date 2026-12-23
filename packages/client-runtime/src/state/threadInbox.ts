@@ -19,11 +19,12 @@ type WorkingThreadInput = Pick<
   | "latestRun"
   | "runtime"
   | "remoteWorking"
+  | "sideChatActivity"
 >;
 
 export function isThreadWorking(thread: WorkingThreadInput): boolean {
   if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
-  return isThreadRunWorking(thread);
+  return isThreadRunWorking(thread) || thread.sideChatActivity?.onlyWorking === true;
 }
 
 /** Like `isThreadWorking`, but a pending guest request does not pause the run itself. */

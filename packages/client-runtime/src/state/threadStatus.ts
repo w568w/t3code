@@ -27,6 +27,7 @@ export type ThreadListStatusInput = Pick<
   | "blockedOnTimerWait"
   | "connectionPhase"
   | "remoteWorking"
+  | "sideChatActivity"
 > & {
   readonly pendingBackgroundTasks?: EnvironmentThreadShell["pendingBackgroundTasks"] | undefined;
   readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest"> | undefined;
@@ -108,7 +109,7 @@ export function resolveThreadListStatus(thread: ThreadListStatusInput): ThreadLi
   if (thread.runtime?.status === "idle") {
     return "waiting";
   }
-  if (thread.remoteWorking) return "working";
+  if (thread.remoteWorking || thread.sideChatActivity?.onlyWorking) return "working";
   if (thread.runtime?.status === "failed") {
     return thread.runtime.lastErrorClass === "usage_limit" ? "limited" : "failed";
   }

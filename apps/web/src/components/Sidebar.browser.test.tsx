@@ -1804,3 +1804,113 @@ describe("sidebar thread project name", () => {
       .toBeInTheDocument();
   });
 });
+
+describe("sidebar side-chat status and badges", () => {
+  it("places an idle parent with a running side chat in Working with Side chat status and inline badge, and shows green badge on unseen completion", async () => {
+    const previousSettings = getClientSettings();
+    const activeProject = project("side-chat-project");
+    __setClientSettingsForTests({
+      ...previousSettings,
+      sidebarWorkingShelfEnabled: true,
+    });
+    const runningParent: EnvironmentThreadShell = {
+      ...threadShell(activeProject.id, 0),
+      sideChatActivity: {
+        running: 1,
+        unseen: 0,
+        startedAt: "2026-03-09T09:59:30.000Z",
+        onlyWorking: true,
+      },
+    };
+    const unseenParent: EnvironmentThreadShell = {
+      ...threadShell(activeProject.id, 1),
+      sideChatActivity: {
+        running: 0,
+        unseen: 1,
+        startedAt: null,
+        onlyWorking: false,
+      },
+    };
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([runningParent, unseenParent]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+
+    await using screen = await render(
+      <SharedTooltipProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </SharedTooltipProvider>,
+    );
+    await using _restore = {
+      [Symbol.asyncDispose]: async () => __setClientSettingsForTests(previousSettings),
+    };
+
+    const runningItem = () =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-thread-item="${scopedThreadKey(scopeThreadRef(runningParent.environmentId, runningParent.id))}"]`,
+      );
+    const unseenItem = () =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-thread-item="${scopedThreadKey(scopeThreadRef(unseenParent.environmentId, unseenParent.id))}"]`,
+      );
+    await expect.poll(runningItem).not.toBeNull();
+    expect(runningItem()!.getAttribute("data-sidebar-section")).toBe("working");
+    expect(runningItem()!.textContent).toContain("Side chat");
+    expect(
+      runningItem()!.querySelector('[role="img"][aria-label="Side chats · 1 running"]'),
+    ).not.toBeNull();
+
+    expect(unseenItem()!.getAttribute("data-sidebar-section")).toBe("active");
+    expect(unseenItem()!.textContent).not.toContain("Done");
+    expect(
+      unseenItem()!.querySelector('[role="img"][aria-label="Side chats · Done (1)"]'),
+    ).not.toBeNull();
+  });
+
+  it("renders the side-chat badge inline in slim compact rows", async () => {
+    const previousSettings = getClientSettings();
+    const activeProject = project("side-chat-slim-project");
+    __setClientSettingsForTests({
+      ...previousSettings,
+      sidebarWorkingShelfEnabled: true,
+    });
+    const snoozedParent: EnvironmentThreadShell = {
+      ...threadShell(activeProject.id, 0),
+      snoozedAt: "2026-03-09T09:50:00.000Z",
+      snoozedUntil: "2099-03-09T12:00:00.000Z",
+      sideChatActivity: {
+        running: 2,
+        unseen: 1,
+        startedAt: "2026-03-09T09:59:30.000Z",
+        onlyWorking: true,
+      },
+    };
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([snoozedParent]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+
+    await using screen = await render(
+      <SharedTooltipProvider>
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      </SharedTooltipProvider>,
+    );
+    await using _restore = {
+      [Symbol.asyncDispose]: async () => __setClientSettingsForTests(previousSettings),
+    };
+
+    const shelf = () =>
+      screen.container.querySelector<HTMLElement>('[data-sidebar-row="shelf:snoozed"]');
+    await expect.poll(shelf).not.toBeNull();
+    await userEvent.click(shelf()!);
+
+    const slimRow = () =>
+      screen.container.querySelector<HTMLElement>('[data-testid="sidebar-row-slim"]');
+    await expect.poll(slimRow).not.toBeNull();
+    expect(
+      slimRow()!.querySelector('[role="img"][aria-label="Side chats · 2 running · Done (1)"]'),
+    ).not.toBeNull();
+  });
+});

@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+import { RuntimeRequestId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 describe("Spec: Thread Fork, Side Chats & Merge Back", () => {
@@ -213,6 +214,73 @@ describe("Spec: Thread Fork, Side Chats & Merge Back", () => {
         Story.when(Thread.unarchive(parent)),
         Story.projection(side, (p) => assert.isNull(p.thread.archivedAt)),
         Story.projection(archivedEarlier, (p) => assert.isNotNull(p.thread.archivedAt)),
+      );
+    },
+  );
+
+  it.effect(
+    "atomically unsettles a settled parent on user side-chat sends and approval responses, and blocks auto-settle while a side chat runs",
+    () => {
+      const parent = Thread.ref("side-unsettle-parent");
+      const side = Thread.ref("side-unsettle-child");
+      return story(
+        Story.runningTurn(parent, "initial parent turn"),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(Thread.fork(parent, side, { sideChat: true })),
+        Story.when(Thread.settle(parent)),
+        Story.call(Provider.unloadThread, { threadId: parent }),
+        Story.succeed(Provider.unloadThread),
+        Story.projection(parent, (p) => assert.equal(p.thread.settledOverride, "settled")),
+
+        // Sending a user message in the side chat atomically reopens the settled parent.
+        Story.when(Thread.send(side, "check edge case")),
+        Story.projection(parent, (p) => {
+          assert.isNull(p.thread.settledOverride);
+          assert.isNotNull(p.thread.unsettledAt);
+        }),
+        Story.call(Provider.forkThread, { threadId: side }),
+        Story.succeed(Provider.forkThread),
+        Story.turnStarts(side, /check edge case/),
+
+        // Auto-settle refuses to settle the parent while its side chat is active.
+        Story.when(Thread.autoSettle(parent)),
+        Story.rejected("OrchestratorDispatchError", /active side chat/),
+
+        // An unstamped or agent-authored response does not unsettle a settled parent;
+        // a real user approval response does.
+        Story.emit(Provider.approvalRequest(side, { id: "side-approve-agent" })),
+        Story.when(Thread.settle(parent)),
+        Story.projection(parent, (p) => assert.equal(p.thread.settledOverride, "settled")),
+        Story.when(
+          Thread.respond(side, "side-approve-agent", {
+            decision: "accept",
+            createdBy: "agent",
+            creationSource: "mcp",
+          }),
+        ),
+        Story.projection(parent, (p) => assert.equal(p.thread.settledOverride, "settled")),
+        Story.call(Provider.respondToRuntimeRequest, {
+          requestId: RuntimeRequestId.make("side-approve-agent"),
+        }),
+        Story.succeed(Provider.respondToRuntimeRequest),
+
+        Story.emit(Provider.approvalRequest(side, { id: "side-approve-1" })),
+        Story.when(
+          Thread.respond(side, "side-approve-1", {
+            decision: "accept",
+            createdBy: "user",
+            creationSource: "web",
+          }),
+        ),
+        Story.projection(parent, (p) => {
+          assert.isNull(p.thread.settledOverride);
+          assert.isNotNull(p.thread.unsettledAt);
+        }),
+        Story.call(Provider.respondToRuntimeRequest, {
+          requestId: RuntimeRequestId.make("side-approve-1"),
+        }),
+        Story.succeed(Provider.respondToRuntimeRequest),
+        Story.emit(Provider.turnCompleted(side)),
       );
     },
   );
