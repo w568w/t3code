@@ -597,6 +597,67 @@ it.effect(
 );
 
 it.effect(
+  "allows plain http peer links when opted in, prefers secure addresses, and blocks stored plain http routes once turned off",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveB(box);
+        const port = new URL(b.url).port;
+        const overlayUrl = `http://box.overlay:${port}`;
+        const a = yield* makeA(laptop).pipe(
+          Effect.provideService(PeerNameLookup.Resolver, {
+            concurrent: 4,
+            lookup: () => Promise.resolve(LOOPBACK),
+          }),
+        );
+
+        // Blocked by default.
+        const initialPairing = yield* b.auth.issuePairingCredential();
+        const rejected = yield* a.links
+          .link({ url: overlayUrl, pairingCode: initialPairing.credential, access: "auto" })
+          .pipe(Effect.flip);
+        expect(rejected.message).toContain("plain http");
+        expect(yield* linkedSessions(b)).toEqual([]);
+
+        // Opting in allows plain http as primary URL (answeringAt) and picked-machine path (answeringAs).
+        yield* a.settings.updateSettings({ allowPlainHttpPeerLinks: true });
+        const linkedDirect = yield* a.links.link({
+          url: overlayUrl,
+          pairingCode: initialPairing.credential,
+          access: "auto",
+        });
+        expect(linkedDirect.urls).toEqual([overlayUrl]);
+        expect((yield* a.links.resolve(box.environmentId)).url).toBe(overlayUrl);
+
+        // Turning the setting back off immediately blocks stored plain-HTTP-only links
+        // from probing, resolving, or sending the token during revocation.
+        yield* a.settings.updateSettings({ allowPlainHttpPeerLinks: false });
+        const [summaryWhileOff] = yield* a.links.list;
+        expect(summaryWhileOff?.status).toBe("unreachable");
+        const resolvedWhileOff = yield* a.links.resolve(box.environmentId).pipe(Effect.flip);
+        expect(resolvedWhileOff.reason).toBe("unreachable");
+        expect(resolvedWhileOff.message).toContain("plain HTTP");
+        const unlinkedWhileOff = yield* a.links.unlink(box.environmentId);
+        expect(unlinkedWhileOff).toEqual({ removed: true, endedThere: false });
+
+        // When both a secure (loopback/https/tailnet) and plain HTTP address answer for a
+        // picked machine, the secure origin is placed first.
+        yield* a.settings.updateSettings({ allowPlainHttpPeerLinks: true });
+        const pickedPairing = yield* b.auth.issuePairingCredential();
+        const linkedPicked = yield* a.links.link({
+          url: overlayUrl,
+          alternateUrls: [b.url],
+          expectedEnvironmentId: box.environmentId,
+          expectedLabel: box.label,
+          pairingCode: pickedPairing.credential,
+          access: "auto",
+        });
+        expect(linkedPicked.urls).toEqual([b.url, overlayUrl]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
   "linking a picked machine skips an address that answers as another, and never signs in there",
   () =>
     Effect.scoped(

@@ -177,12 +177,24 @@ const failStorage = (cause: unknown) =>
     ),
   );
 
+/** Whether `url` uses a transport that already encrypts credentials (HTTPS, loopback, or Tailscale). */
+const isSecurePeerUrl = (url: string): boolean => {
+  const parsed = URL.parse(url);
+  return (
+    parsed !== null &&
+    (parsed.protocol === "https:" ||
+      (parsed.protocol === "http:" &&
+        (isLocalLoopbackHost(parsed.hostname) || isTailnetHost(parsed.hostname))))
+  );
+};
+
 /**
  * The base URL a peer is reached at, normalised to its origin. The pairing
  * code and then the link's token travel to it, so plain http is accepted only
- * where the network already encrypts: this machine, or a Tailscale address.
+ * where the network already encrypts (this machine or Tailscale), unless the
+ * user explicitly opted into plain http peer links in server settings.
  */
-const peerOrigin = (url: string) => {
+const peerOrigin = (url: string, allowPlainHttp = false) => {
   const parsed = URL.parse(url);
   if (parsed === null || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
     return Effect.fail(
@@ -193,20 +205,26 @@ const peerOrigin = (url: string) => {
       }),
     );
   }
-  if (
-    parsed.protocol === "http:" &&
-    !isLocalLoopbackHost(parsed.hostname) &&
-    !isTailnetHost(parsed.hostname)
-  ) {
+  if (!allowPlainHttp && !isSecurePeerUrl(parsed.origin)) {
     return Effect.fail(
       new PeerLinkError({
         reason: "unreachable",
-        message: `${parsed.origin} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address.`,
+        message: `${parsed.origin} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address. Or allow plain HTTP peer links in this environment's Settings.`,
       }),
     );
   }
   return Effect.succeed(parsed.origin);
 };
+
+const preferSecureUrls = (urls: ReadonlyArray<string>): ReadonlyArray<string> => [
+  ...urls.filter(isSecurePeerUrl),
+  ...urls.filter((url) => !isSecurePeerUrl(url)),
+];
+
+const filterAllowedPeerUrls = (
+  urls: ReadonlyArray<string>,
+  allowPlainHttp: boolean,
+): ReadonlyArray<string> => (allowPlainHttp ? urls : urls.filter(isSecurePeerUrl));
 
 /** The system error under a failed connection, such as ECONNREFUSED or ENOTFOUND. */
 const connectionCode = (cause: unknown) =>
@@ -260,6 +278,10 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const isOwnLoopback = yield* LoopbackHost;
   const disabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
+  const allowsPlainHttp = serverSettings.getSettings.pipe(
+    Effect.map((settings) => settings.allowPlainHttpPeerLinks),
+    Effect.orElseSucceed(() => false),
+  );
 
   /** A fresh name for one link's token; the row records it. */
   const newSecretName = random.randomBytes(16).pipe(
@@ -483,12 +505,13 @@ const make = Effect.gen(function* () {
     urls: ReadonlyArray<string>,
     environmentId: EnvironmentId,
     name: string,
+    allowPlainHttp: boolean,
   ) {
     const checked = yield* Effect.forEach(
       urls,
       (url) =>
         Effect.gen(function* () {
-          const origin = yield* peerOrigin(url);
+          const origin = yield* peerOrigin(url, allowPlainHttp);
           // Loopback is this machine, where anything may answer as the one picked.
           if (isOwnLoopback(new URL(origin).hostname)) {
             return yield* new PeerLinkError({
@@ -523,14 +546,21 @@ const make = Effect.gen(function* () {
         ...(answeredAs === undefined ? {} : { answeredAs }),
       });
     }
-    // Each address is kept once, even when two spellings share an origin.
-    const origins = [...new Set(matching.map((found) => found.origin))];
-    return { primary: first.origin, peer: first.descriptor, origins };
+    // Each address is kept once, preferring HTTPS/Tailscale over plain HTTP when both answer.
+    const origins = preferSecureUrls([...new Set(matching.map((found) => found.origin))]);
+    const primary = origins[0]!;
+    const peer = matching.find((found) => found.origin === primary)!.descriptor;
+    return { primary, peer, origins };
   });
 
   /** The peer at `url`, with every address checked for credentials first. */
-  const answeringAt = Effect.fn("PeerLinks.answeringAt")(function* (urls: ReadonlyArray<string>) {
-    const origins = yield* Effect.forEach(urls, peerOrigin);
+  const answeringAt = Effect.fn("PeerLinks.answeringAt")(function* (
+    urls: ReadonlyArray<string>,
+    allowPlainHttp: boolean,
+  ) {
+    const origins = preferSecureUrls(
+      yield* Effect.forEach(urls, (url) => peerOrigin(url, allowPlainHttp)),
+    );
     const primary = origins[0]!;
     return { primary, peer: yield* probe(primary), origins };
   });
@@ -542,16 +572,18 @@ const make = Effect.gen(function* () {
     if (disabled !== undefined) {
       return yield* new PeerLinkError({ reason: "disabled", message: disabled });
     }
+    const allowPlainHttp = yield* allowsPlainHttp;
     const urls = [input.url, ...(input.alternateUrls ?? [])];
     // The user picked a machine: link through the addresses that answer as
     // it, so one that now answers as another never receives the pairing code.
     const { primary, peer, origins } =
       input.expectedEnvironmentId === undefined
-        ? yield* answeringAt(urls)
+        ? yield* answeringAt(urls, allowPlainHttp)
         : yield* answeringAs(
             urls,
             input.expectedEnvironmentId,
             input.expectedLabel ?? input.expectedEnvironmentId,
+            allowPlainHttp,
           );
     const row = yield* readRow(peer.environmentId);
     const stored = Option.isSome(row) ? yield* toLink(row.value) : undefined;
@@ -664,12 +696,14 @@ const make = Effect.gen(function* () {
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
     link: PeerLink,
     now: DateTime.Utc,
+    allowPlainHttp: boolean,
   ): Effect.fn.Return<PeerLinkSummary> {
     if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) return { ...link, status: "expired" };
+    const urls = filterAllowedPeerUrls(link.urls, allowPlainHttp);
     // A race over no addresses never settles.
-    if (link.urls.length === 0) return { ...link, status: "unreachable" };
+    if (urls.length === 0) return { ...link, status: "unreachable" };
     const answered = yield* Effect.raceAll(
-      link.urls.map((url) =>
+      urls.map((url) =>
         answersAs(url, link.environmentId, LIST_PROBE_RETRY_DELAY).pipe(
           Effect.flatMap(Effect.fromOption),
         ),
@@ -689,7 +723,8 @@ const make = Effect.gen(function* () {
         lastError: disabled,
       }));
     }
-    return yield* Effect.forEach(links, (link) => statusOf(link, now), {
+    const allowPlainHttp = yield* allowsPlainHttp;
+    return yield* Effect.forEach(links, (link) => statusOf(link, now, allowPlainHttp), {
       concurrency: "unbounded",
     });
   });
@@ -717,7 +752,7 @@ const make = Effect.gen(function* () {
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
   const revokeAtPeer = Effect.fn("PeerLinks.revokeAtPeer")(
     function* (environmentId: EnvironmentId, urlsJson: string, token: string) {
-      const urls = yield* decodeUrls(urlsJson);
+      const urls = filterAllowedPeerUrls(yield* decodeUrls(urlsJson), yield* allowsPlainHttp);
       // A race over no addresses never settles.
       if (urls.length === 0) return false;
       yield* Effect.raceAll(
@@ -816,14 +851,15 @@ const make = Effect.gen(function* () {
           message: `The link to ${link.label} lost its credential. Link it again.`,
         });
       }
+      const allowedUrls = filterAllowedPeerUrls(link.urls, yield* allowsPlainHttp);
       // The token goes only to an address that still answers as this peer,
       // so one that now answers as another machine never receives it. The
       // addresses race, so a silent one never delays one that answers.
       const answered =
-        link.urls.length === 0
+        allowedUrls.length === 0
           ? Option.none()
           : yield* Effect.raceAll(
-              link.urls.map((url) =>
+              allowedUrls.map((url) =>
                 answersAs(url, environmentId).pipe(
                   Effect.flatMap(Effect.fromOption),
                   Effect.map((peer) => ({ url, peer })),
@@ -833,7 +869,10 @@ const make = Effect.gen(function* () {
       if (Option.isNone(answered)) {
         return yield* new PeerLinkError({
           reason: "unreachable",
-          message: `${link.label} did not answer at ${link.urls.join(", ")}.`,
+          message:
+            allowedUrls.length === 0 && link.urls.length > 0
+              ? `${link.label} only has plain HTTP addresses (${link.urls.join(", ")}), which are blocked while plain HTTP peer links are off.`
+              : `${link.label} did not answer at ${link.urls.join(", ")}.`,
         });
       }
       const { url, peer } = answered.value;

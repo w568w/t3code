@@ -12182,5 +12182,14 @@
   "6a931d86bccd54ff": ["已按最大高度上限 ", ["capturedHeight"], "px 导出。"],
   "94707a3440f7c86c": "侧聊中",
   "0233fed8b82c646e": "侧聊已回复",
-  "e27355fc61295f9c": "侧聊失败"
+  "e27355fc61295f9c": "侧聊失败",
+  "7cef4a9e9c5f805f": "关闭",
+  "d8ceda540dfc08be": "已允许",
+  "d0cff0540d69caae": "明文 HTTP 环境关联",
+  "08e65cca29ec60bd": "明文 http https 组网 easytier wireguard zerotier 环境关联 跳过 证书",
+  "02c21409fd1ca108": ["在 ", ["label"], " 上允许明文 HTTP 环境关联"],
+  "8345054c91075c51": "无法保存明文 HTTP 环境关联设置",
+  "d9604a0395428356": "该服务端不支持明文 HTTP 环境关联",
+  "ae9504dbacf5d682": [["label"], " 运行的服务端版本不支持此设置。"],
+  "50ac49633ea73ad7": "允许通过对方上报的明文 HTTP 地址关联和访问其他环境，不强制要求 HTTPS 或 Tailscale。仅建议在受信任的加密组网（如 EasyTier、WireGuard）下开启。关闭后将立即阻止已有链接继续使用明文 HTTP 地址。"
 }

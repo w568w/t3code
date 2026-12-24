@@ -1783,6 +1783,16 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("link peer another machine vps agents work there handoff pairing code")],
   },
   {
+    id: "allow-plain-http-peer-links",
+    peerLinksOnly: true,
+    title: msg("Plain HTTP peer links"),
+    to: "/settings/connections",
+    targetId: "allow-plain-http-peer-links",
+    searchTerms: [
+      msg("plain http https overlay easytier wireguard zerotier peer link skip insecure"),
+    ],
+  },
+  {
     id: "remote-environments",
     title: msg("Environments"),
     to: "/settings/connections",
