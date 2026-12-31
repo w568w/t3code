@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   T3_MCP_TOOL_NAMES,
+  isT3McpServerName,
   resolveT3McpSummaryAction,
   resolveT3McpToolPresentation,
 } from "./t3McpToolPresentation.ts";
@@ -21,6 +22,9 @@ describe("resolveT3McpToolPresentation", () => {
         "t3_code/",
         "t3code:",
         "mcp_t3-code_",
+        "mcp_t3-code_e3af9d08_",
+        "t3-code_e3af9d08.",
+        "mcp__t3-code_e3af9d08__",
         "T3 Code ",
         "t3-code · ",
       ]) {
@@ -30,6 +34,12 @@ describe("resolveT3McpToolPresentation", () => {
       }
       expect(resolveT3McpToolPresentation(`mcp__another-server__${tool}`), tool).toBeNull();
     }
+    expect(isT3McpServerName("t3-code_e3af9d08")).toBe(true);
+    expect(isT3McpServerName("t3-code_nothex12")).toBe(false);
+    expect(isT3McpServerName("t3_code_e3af9d08")).toBe(false);
+    expect(isT3McpServerName("t3code_e3af9d08")).toBe(false);
+    expect(resolveT3McpToolPresentation("t3code_e3af9d08.html_render")).toBeNull();
+    expect(resolveT3McpToolPresentation("t3_code_e3af9d08.html_render")).toBeNull();
   });
 });
 

@@ -734,6 +734,7 @@ function transcriptToolCallToAcpState(input: {
       status,
       title,
       data: {
+        ...(name.startsWith("mcp_") ? { title } : {}),
         ...(sanitizedInput === undefined ? {} : { rawInput: sanitizedInput }),
         ...(boundedOutput === undefined ? {} : { rawOutput: boundedOutput }),
       },

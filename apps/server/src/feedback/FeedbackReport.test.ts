@@ -30,6 +30,7 @@ describe("resolveFeedbackSubject", () => {
     const tools = ["t3_feedback", "tool_search", "tool_call"];
     for (const [name, subject] of [
       ["mcp_t3-code_tool_search", "tool_search"],
+      ["mcp_t3-code_e3af9d08_tool_call", "tool_call"],
       ["t3-code_t3_feedback", "t3_feedback"],
       ["t3-code-direct.tool_call", "tool_call"],
       ["mcp_t3-code_not_a_tool", "general"],

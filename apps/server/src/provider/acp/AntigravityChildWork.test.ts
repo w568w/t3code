@@ -9,6 +9,7 @@ import { vi } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { extractMcpToolCallIdentity } from "@t3tools/provider-acp/server/runtimeModel";
 
 import {
   antigravitySubagentLaunches,
@@ -2558,4 +2559,47 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         });
       }),
   );
+
+  it("preserves MCP title in data.title so child transcripts recover T3 tool identity", () => {
+    const htmlArgs = { title: "Chart", html: "<p>hi</p>", height: 320 };
+    const entries = transcriptToSubagentEntries(
+      [
+        {
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          tool_calls: [
+            {
+              name: "mcp_t3-code_e3af9d08_tool_call",
+              args: {
+                name: JSON.stringify("html_render"),
+                arguments: JSON.stringify(htmlArgs),
+              },
+            },
+            {
+              name: "mcp_t3-code_e3af9d08_delegate_task",
+              args: { task: JSON.stringify("review") },
+            },
+          ],
+        },
+        { step_index: 2, source: "TOOL", type: "MCP_TOOL", status: "DONE", content: "{}" },
+        { step_index: 3, source: "TOOL", type: "MCP_TOOL", status: "DONE", content: "{}" },
+      ]
+        .map((step) => JSON.stringify(step))
+        .join("\n"),
+      { prompt: "Render chart", finalize: true },
+    );
+    const tools = entries.filter((entry) => entry.kind === "tool");
+    expect(tools).toHaveLength(2);
+    expect(extractMcpToolCallIdentity(tools[0]!.toolCall)).toEqual({
+      server: "t3-code",
+      tool: "html_render",
+      input: htmlArgs,
+    });
+    expect(extractMcpToolCallIdentity(tools[1]!.toolCall)).toEqual({
+      server: "t3-code",
+      tool: "delegate_task",
+    });
+  });
 });

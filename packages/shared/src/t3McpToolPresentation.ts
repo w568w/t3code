@@ -125,6 +125,9 @@ const T3_MCP_SERVER_ALIASES = new Set([
   "t3_code_direct",
 ]);
 
+// Antigravity suffixes per-session copies of colliding MCP servers as `t3-code_<8 lowercase hex>`.
+const T3_MCP_SESSION_SERVER = /^t3-code_[0-9a-f]{8}$/;
+
 // `server: null` removes the server, so that call reads as a removal.
 const MCP_SERVER_REMOVE = tool(
   ["Remove", "Removing", "Removed", "an MCP server"],
@@ -545,22 +548,21 @@ function parseT3McpToolName(value: string): string | null {
   const mcpMatch = /^mcp__(?<server>.+?)__(?<tool>.+)$/i.exec(label);
   if (mcpMatch?.groups) {
     const { server, tool } = mcpMatch.groups;
-    return server !== undefined &&
-      tool !== undefined &&
-      T3_MCP_SERVER_ALIASES.has(server.toLowerCase())
-      ? tool
-      : null;
+    return server !== undefined && tool !== undefined && isT3McpServerName(server) ? tool : null;
   }
 
   const namespaceMatch =
-    /^(?<server>t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
+    /^(?<server>t3[-_]code[-_]direct|t3-code_[0-9a-f]{8}|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
       label,
     );
   if (namespaceMatch?.groups) {
     return namespaceMatch.groups.tool ?? null;
   }
 
-  const prefixed = /^(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(label);
+  const prefixed =
+    /^(?:mcp[-_]{1,2})?(?:t3-code_[0-9a-f]{8}|t3[-_ ]?code)(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(
+      label,
+    );
   const candidate = prefixed?.groups?.tool ?? label;
   if (Object.hasOwn(T3_MCP_TOOLS, candidate)) return candidate;
   // OpenCode 2 thread prefixes can contain underscores; choose the longest known tool-name suffix.
@@ -573,7 +575,7 @@ function parseT3McpToolName(value: string): string | null {
 }
 
 export function isT3McpServerName(server: string): boolean {
-  return T3_MCP_SERVER_ALIASES.has(server.toLowerCase());
+  return T3_MCP_SERVER_ALIASES.has(server.toLowerCase()) || T3_MCP_SESSION_SERVER.test(server);
 }
 
 export function resolveT3McpToolId(toolName: string | null | undefined): string | null {

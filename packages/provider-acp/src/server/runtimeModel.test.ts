@@ -1313,10 +1313,13 @@ describe("extractMcpToolCallIdentity", () => {
       // Kimi retitles with partial JSON and middle-truncates args over 50 characters.
       'delegate_task: {"mode":"async","task":"Ru',
       'delegate_task: {"mode":"async","task":"Ru...cho child-result-42\'"}',
-      // Antigravity: "Running <tool>" before agy 1.5.8, "Run mcp_<server>_<tool>" since, "?" on prompts.
+      // Antigravity: "Running <tool>" before agy 1.5.8, "Run mcp_<server>_<tool>" since, "?" on prompts,
+      // and `t3-code_<8 hex>` for per-session copies in a shared agy process.
       "Running delegate_task",
       "Run mcp_t3-code_delegate_task",
       "Run mcp_t3-code_delegate_task?",
+      "Run mcp_t3-code_e3af9d08_delegate_task",
+      "Run mcp_t3-code_e3af9d08_delegate_task?",
     ]) {
       const toolCall = toolCallFromUpdate({
         sessionUpdate: "tool_call",
@@ -1349,6 +1352,65 @@ describe("extractMcpToolCallIdentity", () => {
       server: "t3-code",
       tool: "html_render",
       input: htmlArgs,
+    });
+
+    expect(
+      extractMcpToolCallIdentity(
+        toolCallFromUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "proxy-1-shared",
+          kind: "other",
+          title: "Run mcp_t3-code_e3af9d08_tool_call",
+          status: "pending",
+          rawInput: { name: "html_render", arguments: htmlArgs },
+        }),
+      ),
+    ).toEqual({
+      server: "t3-code",
+      tool: "html_render",
+      input: htmlArgs,
+    });
+
+    expect(
+      extractMcpToolCallIdentity(
+        toolCallFromUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "proxy-call-mcp-shared",
+          kind: "execute",
+          title: "MCP Tool tool_call",
+          status: "pending",
+          rawInput: {
+            ServerName: "t3-code_e3af9d08",
+            ToolName: "tool_call",
+            Arguments: { name: "html_render", arguments: htmlArgs },
+          },
+        }),
+      ),
+    ).toEqual({
+      server: "t3-code",
+      tool: "html_render",
+      input: htmlArgs,
+    });
+
+    expect(
+      extractMcpToolCallIdentity(
+        toolCallFromUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "direct-call-mcp-shared",
+          kind: "execute",
+          title: "MCP Tool delegate_task",
+          status: "pending",
+          rawInput: {
+            ServerName: "t3-code_e3af9d08",
+            ToolName: "delegate_task",
+            Arguments: { task: "hi" },
+          },
+        }),
+      ),
+    ).toEqual({
+      server: "t3-code",
+      tool: "delegate_task",
+      input: { task: "hi" },
     });
 
     expect(
