@@ -935,6 +935,16 @@ export interface AcpAdapterFlavor {
     | { readonly cursor: number; readonly compactions: ReadonlyArray<AcpObservedCompaction> }
     | undefined
   >;
+  /** Streams live command output outside ACP until `stop` resolves; failures are ignored. */
+  readonly tailCommandOutput?: (input: {
+    readonly sessionId: string;
+    readonly toolCallId: string;
+    readonly stop: Deferred.Deferred<void>;
+    readonly onChunk: (
+      chunk: string,
+      options?: { readonly replace?: boolean },
+    ) => Effect.Effect<void>;
+  }) => Effect.Effect<void>;
   /** Stop replaces the agent process, so a wedged prompt cannot poison later turns. */
   readonly restartRuntimeAfterInterrupt?: boolean;
   /** `session/cancel` leaves session-owned work (such as subagents) running; Stop also closes the session. */
@@ -2249,6 +2259,8 @@ interface ActiveAcpTurn {
   pendingAfterCompaction: Extract<OrchestrationV2TurnItem, { type: "compaction" }> | undefined;
   /** Running command rows. `streaming` ones hold output the stored row does not have yet. */
   readonly liveCommandRows: Map<string, "stored" | "streaming">;
+  /** Flavor-provided live command output tails keyed by `toolCallId`. */
+  readonly commandOutputTails: Map<string, Deferred.Deferred<void>>;
   /** Characters of tool output that arrived since the tool's row was stored; see `holdsOutput`. */
   readonly heldOutput: Map<string, number>;
   readonly subagents: Map<string, ActiveAcpSubagent>;
@@ -7678,7 +7690,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             turnItem.type === "command_execution" &&
             (turnItem.status === "running" || turnItem.status === "pending")
           ) {
+            const tailOwnsLiveOutput =
+              context.commandOutputTails.has(toolCall.toolCallId) &&
+              context.liveCommandRows.get(toolCall.toolCallId) === "streaming";
             if (
+              !tailOwnsLiveOutput &&
               context.liveCommandRows.has(toolCall.toolCallId) &&
               (previous?.data.rawOutput !== toolCall.data.rawOutput ||
                 previous?.data.content !== toolCall.data.content)
@@ -7692,9 +7708,20 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 replace: true,
               });
             }
-            context.liveCommandRows.set(toolCall.toolCallId, "stored");
+            if (!tailOwnsLiveOutput) {
+              context.liveCommandRows.set(toolCall.toolCallId, "stored");
+            }
+            if (turnItem.status === "running") {
+              yield* startCommandOutputTail(
+                context,
+                toolCall.toolCallId,
+                turnItem.threadId,
+                turnItem.id,
+              );
+            }
           } else {
             context.liveCommandRows.delete(toolCall.toolCallId);
+            yield* stopCommandOutputTail(context, toolCall.toolCallId);
           }
           if (
             projectedStatus === undefined &&
@@ -7784,6 +7811,57 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* setTimerWaitIdle(context, true);
             yield* rearmDeferredFinalize(context);
           }).pipe(Effect.forkIn(sessionScope));
+        });
+
+        const stopCommandOutputTail = (context: ActiveAcpTurn, toolCallId: string) =>
+          Effect.suspend(() => {
+            const stop = context.commandOutputTails.get(toolCallId);
+            if (stop === undefined) return Effect.void;
+            context.commandOutputTails.delete(toolCallId);
+            return Deferred.succeed(stop, undefined).pipe(Effect.asVoid);
+          });
+
+        const startCommandOutputTail = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          toolCallId: string,
+          threadId: ThreadId,
+          itemId: OrchestrationV2TurnItem["id"],
+        ) {
+          const tailCommandOutput = flavor.tailCommandOutput;
+          if (
+            tailCommandOutput === undefined ||
+            (context.finalized && !context.unawaitedToolCallIds.has(toolCallId)) ||
+            context.commandOutputTails.has(toolCallId)
+          ) {
+            return;
+          }
+          const stop = yield* Deferred.make<void>();
+          context.commandOutputTails.set(toolCallId, stop);
+          yield* tailCommandOutput({
+            sessionId: context.nativeThreadId,
+            toolCallId,
+            stop,
+            onChunk: Effect.fnUntraced(function* (chunk, chunkOptions) {
+              if (
+                context.commandOutputTails.get(toolCallId) !== stop ||
+                !context.liveCommandRows.has(toolCallId)
+              ) {
+                return;
+              }
+              if (chunk.length > 0) {
+                context.liveCommandRows.set(toolCallId, "streaming");
+                context.lastProgressAt = yield* Clock.currentTimeMillis;
+              }
+              yield* emitProviderEvent({
+                type: "command_output.delta",
+                driver,
+                threadId,
+                itemId,
+                chunk,
+                ...(chunkOptions?.replace === true ? { replace: true } : {}),
+              });
+            }),
+          }).pipe(Effect.ignoreCause, Effect.forkIn(sessionScope));
         });
 
         /**
@@ -11759,6 +11837,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
           }
           yield* cancelTimerWaitIdleFiber(context);
+          for (const toolCallId of context.commandOutputTails.keys()) {
+            if (
+              settledStatus === "completed" &&
+              context.unawaitedToolCallIds.has(toolCallId) &&
+              !holdExpiredCommandIds.has(toolCallId)
+            ) {
+              continue;
+            }
+            yield* stopCommandOutputTail(context, toolCallId);
+          }
           const directStopQuarantine = yield* Ref.get(stoppedRunQuarantine);
           const readTranscript = flavor.makeSubagentTranscriptBatch?.();
           if (flavor.subagentsIdleOnTurnCompletion === true) {
@@ -13641,6 +13729,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               compactionCounts: new Map(),
               pendingAfterCompaction: undefined,
               liveCommandRows: new Map(),
+              commandOutputTails: new Map(),
               heldOutput: new Map(),
               subagents: new Map(),
               subagentsBySessionId: new Map(),

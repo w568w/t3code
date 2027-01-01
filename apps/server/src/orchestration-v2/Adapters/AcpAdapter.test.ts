@@ -3456,6 +3456,64 @@ describe("AcpAdapter", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("streams flavor-tailed live command output while running and stops on completion", () =>
+    Effect.gen(function* () {
+      let startedCalls = 0;
+      const allowSecondUpdate = yield* Deferred.make<void>();
+      const allowFinish = yield* Deferred.make<void>();
+      const stopped = yield* Deferred.make<void>();
+      const acp = yield* openAcpHarness({
+        flavor: {
+          tailCommandOutput: ({ toolCallId, stop, onChunk }) =>
+            Effect.gen(function* () {
+              startedCalls += 1;
+              assert.equal(toolCallId, "cmd-tail-1");
+              yield* onChunk("line 1\n", { replace: true });
+              yield* Deferred.succeed(allowSecondUpdate, undefined);
+              yield* onChunk("line 2\n");
+              yield* onChunk("tail\n", { replace: true });
+              yield* Deferred.succeed(allowFinish, undefined);
+              yield* Deferred.await(stop);
+              yield* Deferred.succeed(stopped, undefined);
+              yield* onChunk("after-stop\n");
+            }),
+        },
+        runtime: {
+          onPrompt: Effect.fn("flavorTail.onPrompt")(function* (_p, _o, ctrl) {
+            yield* emit(
+              ctrl,
+              u.tc("cmd-tail-1", "echo hi", "execute", "pending", {
+                rawInput: { command: "echo hi" },
+              }),
+            );
+            assert.equal(startedCalls, 0);
+            yield* emit(ctrl, u.tcu("cmd-tail-1", { status: "in_progress" }));
+            yield* Deferred.await(allowSecondUpdate);
+            // Competing in_progress updates must not restart the tail or wipe streamed output.
+            yield* emit(ctrl, u.tcu("cmd-tail-1", { status: "in_progress", rawOutput: "" }));
+            yield* Deferred.await(allowFinish);
+            yield* emit(ctrl, u.done("cmd-tail-1", { rawOutput: "final output\n" }));
+            yield* Deferred.await(stopped);
+            return { stopReason: "end_turn" as const };
+          }),
+        },
+      });
+      assert.equal((yield* acp.thread.turn("run")).terminal.status, "completed");
+      assert.equal(startedCalls, 1);
+      assert.deepEqual(
+        acp.eventsOf("command_output.delta").map(({ chunk, replace }) => [chunk, replace]),
+        [
+          ["line 1\n", true],
+          ["line 2\n", undefined],
+          ["tail\n", true],
+        ],
+      );
+      const last = acp.items().findLast((item) => item.type === "command_execution");
+      assert.equal(last?.status, "completed");
+      assert.equal(last?.output, "final output\n");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("keeps all the text of an agent message sent in one long chunk", () =>
     Effect.gen(function* () {
       const answer = `${"Line of a long answer.\n".repeat(3_000)}THE END`;

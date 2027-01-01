@@ -46,6 +46,7 @@ import {
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
+import { tailAntigravityCommandOutput } from "../../provider/acp/AntigravityCommandOutputTail.ts";
 import { antigravitySessionBelongsToOtherWorkspace } from "../../provider/acp/AntigravitySessionFiles.ts";
 import {
   antigravitySteerWasRead,
@@ -635,6 +636,8 @@ export function makeAntigravityAcpAdapterFlavor(
             readAntigravityExecutedModel({ profileDirectory, sessionId }),
           readSessionCompactions: (sessionId, afterCursor) =>
             readAntigravitySessionCompactions(profileDirectory, sessionId, afterCursor),
+          tailCommandOutput: (tailInput) =>
+            tailAntigravityCommandOutput({ ...tailInput, profileDirectory }),
         }),
   };
 }

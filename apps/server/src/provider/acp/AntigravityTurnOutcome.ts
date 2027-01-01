@@ -183,6 +183,7 @@ const readSteps = <A>(file: string, read: (database: NodeSqlite.DatabaseSync) =>
     },
     catch: sessionLogError,
   });
+export { readSteps as readAntigravitySteps };
 
 const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
   const index = database.prepare("SELECT max(idx) AS idx FROM steps").get()?.idx;
